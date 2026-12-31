@@ -38,7 +38,9 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
 
 `GET /` (Basic Auth из `DASHBOARD_USER`/`DASHBOARD_PASSWORD`) — простая HTML-страница:
 
-- фильтры по датам (UTC) и персонажу;
+- фильтры по датам (UTC), персонажу, составу (`comp`) и споту (`spot`);
+- карточка «Пати / Эффективность»: суммарные XP/h, Net/Gross Gold/h, Potion Cost/h,
+  Merchant XP/h, Δ Gear Score, смерти и deaths/h, Focus Uptime % и разбивка по персонажам;
 - таблица сумм счётчиков и последних значений гейджей за период;
 - таблица сессий (по `sessionId` батчей; для старых данных без него — группа `legacy`);
 - простые линейные графики (canvas, без внешних библиотек) по выбранной метрике
@@ -47,7 +49,7 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
 ## API
 
 - `POST /api/ingest` — только `Authorization: Bearer <STATS_TOKEN>`.
-- `GET /api/summary`, `GET /api/sessions`, `GET /api/series` — `Authorization: Bearer <STATS_TOKEN>`
+- `GET /api/summary`, `GET /api/sessions`, `GET /api/series`, `GET /api/party` — `Authorization: Bearer <STATS_TOKEN>`
   **или** Basic Auth (`DASHBOARD_USER`/`DASHBOARD_PASSWORD`).
 - `GET /health` — без авторизации.
 
@@ -64,12 +66,21 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
   "scenario": "farm",
   "sentAt": 1767225600000,
   "counters": { "deaths": 1, "items_sold": 12, "gold_from_sales": 3400 },
-  "gauges": { "gold": 12345, "level": 7, "free_slots": 8 }
+  "gauges": { "gold": 12345, "level": 7, "free_slots": 8 },
+  "tags": {
+    "role": "leader",
+    "ctype": "mage",
+    "spot": "main:goo",
+    "comp": "mage+priest+warrior"
+  }
 }
 ```
 
 - `counters` — **дельты** (сервер хранит каждый батч отдельным семплом, сумму считает при запросе);
 - `gauges` — последние значения на момент отправки;
+- `tags` — опциональные метаданные (`role`, `ctype`, `spot`, `comp` сохраняются в
+  `session_meta` по `(character, scenario, sessionId)` через COALESCE); до 16 ключей
+  `[a-zA-Z0-9_.:-]{1,32}`, строковые значения после trim до 80 символов;
 - `sessionId` — идентификатор запуска (клиент генерирует его при старте сценария);
 - `batchId` используется для идемпотентности: повторный батч с тем же id игнорируется;
 - лимит тела: 64 KB, до 200 метрик каждого типа, имя метрики `[a-zA-Z0-9_.:-]{1,80}`.
@@ -82,17 +93,26 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
 - `counters`: суммы по каждой метрике (`character`, `scenario`, `metric`, `total`, `samples`, `lastTs`);
 - `gauges`: последнее значение каждой метрики (`character`, `scenario`, `metric`, `value`, `ts`).
 
-Фильтры `character`, `scenario`, `from`, `to` (unix ms; `to` не включительно) опциональны.
+Фильтры `character`, `scenario`, `from`, `to` (unix ms; `to` не включительно),
+`comp`, `spot` опциональны; `comp`/`spot` фильтруют по `session_meta` через EXISTS.
 
-### `GET /api/sessions?character=&scenario=&from=&to=`
+### `GET /api/sessions?character=&scenario=&comp=&spot=&from=&to=`
 
 Список сессий: `character`, `scenario`, `sessionId`, `startTs`, `endTs`, `sampleCount`,
 `counters` (суммы за сессию), `gauges` (последние значения).
 
-### `GET /api/series?metric=&character=&scenario=&kind=&from=&to=&limit=`
+### `GET /api/series?metric=&character=&scenario=&kind=&comp=&spot=&from=&to=&limit=`
 
 Сырые семплы для графиков (по возрастанию времени), `limit` от 1 до 5000 (по умолчанию 200).
 `kind` — `counter` или `gauge`.
+
+### `GET /api/party?scenario=&comp=&spot=&from=&to=`
+
+Парти-wide агрегаты за период: `availableTags` (`comps`, `spots`), `totals` (`fighters`,
+`xpPerHour`, `merchantXpPerHour`, `grossGoldPerHour`, `netGoldPerHour`,
+`potionCostPerHour`, `deaths`, `deathsPerHour`, `gearScoreDelta`, `focusUptimePct`)
+и `characters` с разбивкой по персонажам (`role`, `ctype`, `spot`, `comp`, XP/золото,
+Δ Gear Score, смерти, focus mismatch, uptime, `lastTs`).
 
 Примеры:
 

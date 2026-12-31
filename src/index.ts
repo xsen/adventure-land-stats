@@ -65,6 +65,20 @@ db.exec(`
     ON samples (character, scenario, metric, ts);
   CREATE INDEX IF NOT EXISTS idx_samples_ts
     ON samples (ts);
+
+  CREATE TABLE IF NOT EXISTS session_meta (
+    character TEXT NOT NULL,
+    scenario TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    role TEXT,
+    ctype TEXT,
+    spot TEXT,
+    comp TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (character, scenario, session_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_session_meta_spot ON session_meta (spot);
+  CREATE INDEX IF NOT EXISTS idx_session_meta_comp ON session_meta (comp);
 `);
 
 const sampleColumns = db.prepare("PRAGMA table_info(samples)").all() as Array<{ name: string }>;
@@ -81,6 +95,7 @@ interface IngestBatch {
   sentAt: number | null;
   counters: Record<string, number>;
   gauges: Record<string, number>;
+  tags: Record<string, string>;
 }
 
 interface PeriodFilter {
@@ -88,6 +103,8 @@ interface PeriodFilter {
   toTs?: number;
   character?: string;
   scenario?: string;
+  comp?: string;
+  spot?: string;
 }
 
 interface SummaryResult {
@@ -141,6 +158,26 @@ function parseMetricMap(value: unknown, field: string): Record<string, number> |
   return result;
 }
 
+function parseTags(value: unknown): Record<string, string> | string {
+  if (value === undefined) return Object.create(null) as Record<string, string>;
+  if (!isPlainObject(value)) return "tags must be an object";
+  const entries = Object.entries(value);
+  if (entries.length > 16) return "tags has too many keys (max 16)";
+  const result = Object.create(null) as Record<string, string>;
+  for (const [rawKey, rawValue] of entries) {
+    const key = rawKey.trim();
+    if (!/^[a-zA-Z0-9_.:-]{1,32}$/.test(key)) {
+      return `tags has invalid key: ${rawKey}`;
+    }
+    if (typeof rawValue !== "string") {
+      return `tags.${key} must be a string`;
+    }
+    const val = rawValue.trim().slice(0, 80);
+    if (val) result[key] = val;
+  }
+  return result;
+}
+
 function parseBatch(body: unknown): IngestBatch | string {
   if (!isPlainObject(body)) return "body must be a JSON object";
 
@@ -164,6 +201,9 @@ function parseBatch(body: unknown): IngestBatch | string {
   const gauges = parseMetricMap(body.gauges, "gauges");
   if (typeof gauges === "string") return gauges;
 
+  const tags = parseTags(body.tags);
+  if (typeof tags === "string") return tags;
+
   if (Object.keys(counters).length === 0 && Object.keys(gauges).length === 0) {
     return "batch contains no metrics";
   }
@@ -171,7 +211,7 @@ function parseBatch(body: unknown): IngestBatch | string {
   const sentAt =
     typeof body.sentAt === "number" && Number.isFinite(body.sentAt) ? body.sentAt : null;
 
-  return { batchId, sessionId, character, scenario, sentAt, counters, gauges };
+  return { batchId, sessionId, character, scenario, sentAt, counters, gauges, tags };
 }
 
 const insertBatch = db.prepare(
@@ -180,6 +220,16 @@ const insertBatch = db.prepare(
 const insertSample = db.prepare(
   `INSERT INTO samples (batch_id, character, scenario, session_id, metric, kind, value, ts)
    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+);
+const upsertSessionMeta = db.prepare(
+  `INSERT INTO session_meta (character, scenario, session_id, role, ctype, spot, comp, updated_at)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(character, scenario, session_id) DO UPDATE SET
+     role = COALESCE(excluded.role, session_meta.role),
+     ctype = COALESCE(excluded.ctype, session_meta.ctype),
+     spot = COALESCE(excluded.spot, session_meta.spot),
+     comp = COALESCE(excluded.comp, session_meta.comp),
+     updated_at = excluded.updated_at`,
 );
 
 const ingestTx = db.transaction((batch: IngestBatch, receivedAt: number) => {
@@ -214,6 +264,18 @@ const ingestTx = db.transaction((batch: IngestBatch, receivedAt: number) => {
       receivedAt,
     );
     inserted++;
+  }
+  if (batch.sessionId && Object.keys(batch.tags).length > 0) {
+    upsertSessionMeta.run(
+      batch.character,
+      batch.scenario,
+      batch.sessionId,
+      batch.tags.role ?? null,
+      batch.tags.ctype ?? null,
+      batch.tags.spot ?? null,
+      batch.tags.comp ?? null,
+      receivedAt,
+    );
   }
   return { duplicate: false, inserted };
 });
@@ -300,6 +362,8 @@ function parsePeriod(req: Request): PeriodFilter {
     toTs: parseEpochQuery(req.query.to),
     character: firstQueryValue(req.query.character),
     scenario: firstQueryValue(req.query.scenario),
+    comp: firstQueryValue(req.query.comp),
+    spot: firstQueryValue(req.query.spot),
   };
 }
 
@@ -307,7 +371,7 @@ function buildWhere(period: PeriodFilter, extra?: { kind?: string; metric?: stri
   where: string;
   params: unknown[];
 } {
-  const prefix = extra?.alias ? `${extra.alias}.` : "";
+  const prefix = extra?.alias ? `${extra.alias}.` : "samples.";
   const filters: string[] = [];
   const params: unknown[] = [];
   if (extra?.kind) {
@@ -333,6 +397,18 @@ function buildWhere(period: PeriodFilter, extra?: { kind?: string; metric?: stri
   if (period.toTs !== undefined) {
     filters.push(`${prefix}ts < ?`);
     params.push(period.toTs);
+  }
+  if (period.comp) {
+    filters.push(
+      `EXISTS (SELECT 1 FROM session_meta sm WHERE sm.character = ${prefix}character AND sm.scenario = ${prefix}scenario AND sm.session_id = ${prefix}session_id AND sm.comp = ?)`,
+    );
+    params.push(period.comp);
+  }
+  if (period.spot) {
+    filters.push(
+      `EXISTS (SELECT 1 FROM session_meta sm WHERE sm.character = ${prefix}character AND sm.scenario = ${prefix}scenario AND sm.session_id = ${prefix}session_id AND sm.spot = ?)`,
+    );
+    params.push(period.spot);
   }
   return { where: filters.length > 0 ? filters.join(" AND ") : "1 = 1", params };
 }
@@ -457,6 +533,313 @@ function getSessions(period: PeriodFilter): SessionResult[] {
   return Array.from(sessions.values());
 }
 
+interface PartyCharacterRow {
+  character: string;
+  role: string | null;
+  ctype: string | null;
+  spot: string | null;
+  comp: string | null;
+  xpPerHour: number;
+  netGoldPerHour: number;
+  grossGoldPerHour: number;
+  deaths: number;
+  gearScoreStart: number | null;
+  gearScoreEnd: number | null;
+  gearScoreDelta: number;
+  focusMismatchMs: number;
+  uptimeS: number;
+  lastTs: number;
+}
+
+interface PartyTotals {
+  fighters: number;
+  xpPerHour: number;
+  merchantXpPerHour: number;
+  grossGoldPerHour: number;
+  netGoldPerHour: number;
+  potionCostPerHour: number;
+  deaths: number;
+  deathsPerHour: number;
+  gearScoreDelta: number;
+  focusUptimePct: number | null;
+}
+
+interface PartyResult {
+  availableTags: { comps: string[]; spots: string[] };
+  totals: PartyTotals;
+  characters: PartyCharacterRow[];
+}
+
+function getAvailableTags(period: PeriodFilter): { comps: string[]; spots: string[] } {
+  const filters: string[] = [];
+  const params: unknown[] = [];
+  if (period.scenario) {
+    filters.push("scenario = ?");
+    params.push(period.scenario);
+  }
+  if (period.fromTs !== undefined) {
+    filters.push("updated_at >= ?");
+    params.push(period.fromTs);
+  }
+  if (period.toTs !== undefined) {
+    filters.push("updated_at < ?");
+    params.push(period.toTs);
+  }
+  const where = filters.length > 0 ? filters.join(" AND ") : "1 = 1";
+  const comps = (
+    db
+      .prepare(
+        `SELECT DISTINCT comp FROM session_meta
+         WHERE comp IS NOT NULL AND comp <> '' AND ${where}
+         ORDER BY comp`,
+      )
+      .all(...params) as Array<{ comp: string }>
+  ).map((row) => row.comp);
+  const spots = (
+    db
+      .prepare(
+        `SELECT DISTINCT spot FROM session_meta
+         WHERE spot IS NOT NULL AND spot <> '' AND ${where}
+         ORDER BY spot`,
+      )
+      .all(...params) as Array<{ spot: string }>
+  ).map((row) => row.spot);
+  return { comps, spots };
+}
+
+function getParty(period: PeriodFilter): PartyResult {
+  const availableTags = getAvailableTags(period);
+  const where = buildWhere(period);
+
+  const spans = db
+    .prepare(
+      `SELECT character, MIN(ts) AS startTs, MAX(ts) AS endTs, COUNT(*) AS samples
+       FROM samples
+       WHERE ${where.where}
+       GROUP BY character
+       ORDER BY character`,
+    )
+    .all(...where.params) as Array<{
+    character: string;
+    startTs: number;
+    endTs: number;
+    samples: number;
+  }>;
+
+  if (spans.length === 0) {
+    return {
+      availableTags,
+      totals: {
+        fighters: 0,
+        xpPerHour: 0,
+        merchantXpPerHour: 0,
+        grossGoldPerHour: 0,
+        netGoldPerHour: 0,
+        potionCostPerHour: 0,
+        deaths: 0,
+        deathsPerHour: 0,
+        gearScoreDelta: 0,
+        focusUptimePct: null,
+      },
+      characters: [],
+    };
+  }
+
+  const gaugeWhere = buildWhere(period, { kind: "gauge" });
+  const latestGaugeRows = db
+    .prepare(
+      `SELECT s.character, s.metric, s.value
+       FROM samples s
+       JOIN (
+         SELECT character, metric, MAX(id) AS id
+         FROM samples
+         WHERE ${gaugeWhere.where}
+         GROUP BY character, metric
+       ) latest ON latest.id = s.id`,
+    )
+    .all(...gaugeWhere.params) as Array<{
+    character: string;
+    metric: string;
+    value: number;
+  }>;
+
+  const firstGearWhere = buildWhere(period, { kind: "gauge", metric: "gear_score" });
+  const firstGearRows = db
+    .prepare(
+      `SELECT s.character, s.value
+       FROM samples s
+       JOIN (
+         SELECT character, MIN(id) AS id
+         FROM samples
+         WHERE ${firstGearWhere.where}
+         GROUP BY character
+       ) first ON first.id = s.id`,
+    )
+    .all(...firstGearWhere.params) as Array<{ character: string; value: number }>;
+
+  const deathsWhere = buildWhere(period, { kind: "counter", metric: "deaths" });
+  const deathRows = db
+    .prepare(
+      `SELECT character, SUM(value) AS total
+       FROM samples
+       WHERE ${deathsWhere.where}
+       GROUP BY character`,
+    )
+    .all(...deathsWhere.params) as Array<{ character: string; total: number }>;
+
+  const metaRows = db
+    .prepare(
+      `SELECT sm.character, sm.role, sm.ctype, sm.spot, sm.comp, sm.updated_at
+       FROM session_meta sm
+       JOIN (
+         SELECT DISTINCT character, scenario, session_id
+         FROM samples
+         WHERE ${where.where} AND session_id IS NOT NULL
+       ) active
+         ON active.character = sm.character
+        AND active.scenario = sm.scenario
+        AND active.session_id = sm.session_id
+       ORDER BY sm.updated_at ASC`,
+    )
+    .all(...where.params) as Array<{
+    character: string;
+    role: string | null;
+    ctype: string | null;
+    spot: string | null;
+    comp: string | null;
+    updated_at: number;
+  }>;
+
+  const gaugesByCharacter = new Map<string, Map<string, number>>();
+  for (const row of latestGaugeRows) {
+    let map = gaugesByCharacter.get(row.character);
+    if (!map) {
+      map = new Map();
+      gaugesByCharacter.set(row.character, map);
+    }
+    map.set(row.metric, row.value);
+  }
+  const firstGearByCharacter = new Map<string, number>();
+  for (const row of firstGearRows) firstGearByCharacter.set(row.character, row.value);
+  const deathsByCharacter = new Map<string, number>();
+  for (const row of deathRows) deathsByCharacter.set(row.character, row.total);
+  const metaByCharacter = new Map<
+    string,
+    { role: string | null; ctype: string | null; spot: string | null; comp: string | null }
+  >();
+  for (const row of metaRows) {
+    metaByCharacter.set(row.character, {
+      role: row.role,
+      ctype: row.ctype,
+      spot: row.spot,
+      comp: row.comp,
+    });
+  }
+
+  type InternalCharacter = PartyCharacterRow & {
+    isMerchant: boolean;
+    merchantXpPerHour: number;
+    potionCostPerHour: number;
+    startTs: number;
+    endTs: number;
+  };
+  const internal: InternalCharacter[] = [];
+
+  for (const span of spans) {
+    const gauges = gaugesByCharacter.get(span.character) ?? new Map<string, number>();
+    const meta = metaByCharacter.get(span.character);
+    const role = meta?.role ?? null;
+    const ctype = meta?.ctype ?? null;
+    const hasMerchantXp = gauges.has("merchant_xp_per_hour");
+    const isMerchant =
+      role === "merchant" ||
+      ctype === "merchant" ||
+      (!gauges.has("xp_per_hour") && hasMerchantXp);
+    const merchantXpPerHour = gauges.get("merchant_xp_per_hour") ?? 0;
+    const heroXpPerHour = gauges.get("xp_per_hour") ?? 0;
+    const gearStart = firstGearByCharacter.get(span.character) ?? null;
+    const gearEnd = gauges.has("gear_score") ? (gauges.get("gear_score") as number) : null;
+    const gearDelta = gearStart !== null && gearEnd !== null ? gearEnd - gearStart : 0;
+
+    internal.push({
+      character: span.character,
+      role: role ?? (isMerchant ? "merchant" : null),
+      ctype: ctype ?? (isMerchant ? "merchant" : null),
+      spot: meta?.spot ?? null,
+      comp: meta?.comp ?? null,
+      xpPerHour: isMerchant ? merchantXpPerHour : heroXpPerHour,
+      netGoldPerHour: gauges.get("net_gold_per_hour") ?? 0,
+      grossGoldPerHour: gauges.get("gold_per_hour") ?? 0,
+      deaths: deathsByCharacter.get(span.character) ?? 0,
+      gearScoreStart: gearStart,
+      gearScoreEnd: gearEnd,
+      gearScoreDelta: gearDelta,
+      focusMismatchMs: gauges.get("focus_mismatch_ms") ?? 0,
+      uptimeS: gauges.get("uptime_s") ?? 0,
+      lastTs: span.endTs,
+      isMerchant,
+      merchantXpPerHour,
+      potionCostPerHour: gauges.get("potion_cost_per_hour") ?? 0,
+      startTs: span.startTs,
+      endTs: span.endTs,
+    });
+  }
+
+  const fighterRows = internal.filter((row) => !row.isMerchant);
+  const merchantRows = internal.filter((row) => row.isMerchant);
+  const sum = (rows: InternalCharacter[], pick: (row: InternalCharacter) => number): number =>
+    rows.reduce((total, row) => total + pick(row), 0);
+
+  const partyHours = fighterRows.reduce((maxHours, row) => {
+    const spanHours = Math.max(0, (row.endTs - row.startTs) / 3_600_000);
+    const uptimeHours = Math.max(0, row.uptimeS / 3600);
+    return Math.max(maxHours, spanHours, uptimeHours);
+  }, 0);
+  const totalDeaths = sum(fighterRows, (row) => row.deaths);
+  const totalFocusMismatchMs = sum(fighterRows, (row) => row.focusMismatchMs);
+  const totalUptimeMs = sum(fighterRows, (row) => row.uptimeS) * 1000;
+  const focusUptimePct =
+    totalUptimeMs > 0
+      ? Math.min(
+          100,
+          Math.max(0, 100 * (1 - totalFocusMismatchMs / totalUptimeMs)),
+        )
+      : null;
+
+  const totals: PartyTotals = {
+    fighters: fighterRows.length,
+    xpPerHour: sum(fighterRows, (row) => row.xpPerHour),
+    merchantXpPerHour: sum(merchantRows, (row) => row.merchantXpPerHour),
+    grossGoldPerHour: sum(fighterRows, (row) => row.grossGoldPerHour),
+    netGoldPerHour: sum(fighterRows, (row) => row.netGoldPerHour),
+    potionCostPerHour: sum(fighterRows, (row) => row.potionCostPerHour),
+    deaths: totalDeaths,
+    deathsPerHour: totalDeaths / Math.max(partyHours, 1 / 60),
+    gearScoreDelta: sum(fighterRows, (row) => row.gearScoreDelta),
+    focusUptimePct,
+  };
+
+  const characters: PartyCharacterRow[] = internal.map((row) => ({
+    character: row.character,
+    role: row.role,
+    ctype: row.ctype,
+    spot: row.spot,
+    comp: row.comp,
+    xpPerHour: row.xpPerHour,
+    netGoldPerHour: row.netGoldPerHour,
+    grossGoldPerHour: row.grossGoldPerHour,
+    deaths: row.deaths,
+    gearScoreStart: row.gearScoreStart,
+    gearScoreEnd: row.gearScoreEnd,
+    gearScoreDelta: row.gearScoreDelta,
+    focusMismatchMs: row.focusMismatchMs,
+    uptimeS: row.uptimeS,
+    lastTs: row.lastTs,
+  }));
+
+  return { availableTags, totals, characters };
+}
+
 function escapeHtml(value: unknown): string {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -494,6 +877,83 @@ function parseDateInput(value: unknown): number | undefined {
   if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return undefined;
   const parsed = Date.parse(`${raw}T00:00:00.000Z`);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function formatSigned(value: number): string {
+  return `${value >= 0 ? "+" : ""}${formatNumber(value)}`;
+}
+
+function renderSelectOptions(values: string[], selected?: string): string {
+  const list = [...values];
+  if (selected && !list.includes(selected)) list.push(selected);
+  list.sort((a, b) => a.localeCompare(b));
+  return list
+    .map(
+      (value) =>
+        `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(value)}</option>`,
+    )
+    .join("");
+}
+
+function renderPartyCard(party: PartyResult): string {
+  const totals = party.totals;
+  const hasGearData = party.characters.some(
+    (row) => row.gearScoreStart !== null || row.gearScoreEnd !== null,
+  );
+  const gearDeltaText = hasGearData ? formatSigned(totals.gearScoreDelta) : "—";
+  const focusText =
+    totals.focusUptimePct === null ? "—" : `${formatNumber(totals.focusUptimePct)}%`;
+  const kpi = (label: string, value: string): string =>
+    `<div class="kpi"><div class="label">${escapeHtml(label)}</div><div class="value">${escapeHtml(value)}</div></div>`;
+
+  const rows = party.characters
+    .map((row) => {
+      const gearDelta =
+        row.gearScoreStart !== null && row.gearScoreEnd !== null
+          ? formatSigned(row.gearScoreDelta)
+          : "—";
+      const cellOrDash = (value: string | null): string =>
+        value === null || value === "" ? "—" : escapeHtml(value);
+      return `<tr>
+        <td>${escapeHtml(row.character)}</td>
+        <td>${cellOrDash(row.role)}</td>
+        <td>${cellOrDash(row.ctype)}</td>
+        <td class="mono">${cellOrDash(row.spot)}</td>
+        <td class="mono">${cellOrDash(row.comp)}</td>
+        <td class="num">${formatNumber(row.xpPerHour)}</td>
+        <td class="num">${formatNumber(row.netGoldPerHour)}</td>
+        <td class="num">${gearDelta}</td>
+        <td class="num">${formatNumber(row.deaths)}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const table =
+    party.characters.length > 0
+      ? `<div class="table-wrap"><table class="party-table">
+          <thead><tr>
+            <th>Персонаж</th><th>Роль</th><th>Класс</th><th>Спот</th><th>Состав</th>
+            <th class="num">XP/h</th><th class="num">Net g/h</th><th class="num">Δ GS</th><th class="num">Смерти</th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`
+      : `<p class="muted">Нет данных за выбранный период</p>`;
+
+  return `<section class="card party-card">
+    <h2>Пати / Эффективность <span class="muted small">бойцов: ${totals.fighters}</span></h2>
+    <div class="kpi-grid">
+      ${kpi("Total Party XP/h", formatNumber(totals.xpPerHour))}
+      ${kpi("Total Net Gold/h", formatNumber(totals.netGoldPerHour))}
+      ${kpi("Gross Gold/h", formatNumber(totals.grossGoldPerHour))}
+      ${kpi("Potion Cost/h", formatNumber(totals.potionCostPerHour))}
+      ${kpi("Merchant XP/h", formatNumber(totals.merchantXpPerHour))}
+      ${kpi("Δ Gear Score", gearDeltaText)}
+      ${kpi("Deaths", formatNumber(totals.deaths))}
+      ${kpi("Deaths/h", formatNumber(totals.deathsPerHour))}
+      ${kpi("Focus Uptime %", focusText)}
+    </div>
+    ${table}
+  </section>`;
 }
 
 function renderPivotTable(
@@ -576,6 +1036,7 @@ function renderSessionsTable(sessions: SessionResult[]): string {
 function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: string, metric: string): string {
   const summary = getSummary(period);
   const sessions = getSessions(period);
+  const party = getParty(period);
 
   const characters = Array.from(
     new Set([
@@ -597,6 +1058,8 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
         `<option value="${escapeHtml(name)}"${name === period.character ? " selected" : ""}>${escapeHtml(name)}</option>`,
     )
     .join("");
+  const compOptions = renderSelectOptions(party.availableTags.comps, period.comp);
+  const spotOptions = renderSelectOptions(party.availableTags.spots, period.spot);
   const metricOptions = allMetrics
     .map(
       (name) =>
@@ -621,6 +1084,8 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     character: period.character ?? null,
     metric: selectedMetric,
     kind: metricKinds[selectedMetric] ?? null,
+    comp: period.comp ?? null,
+    spot: period.spot ?? null,
     characters,
   };
 
@@ -652,6 +1117,12 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space:nowrap; font-size:12px; }
     td.metrics { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; min-width:220px; }
     .charts { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:16px; }
+    .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin-bottom:14px; }
+    .kpi { background:#0d1017; border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+    .kpi .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+    .kpi .value { font-size:18px; font-weight:650; margin-top:2px; font-variant-numeric:tabular-nums; }
+    .party-card h2 .small { margin-left:8px; }
+    .party-table td { font-size:12px; }
     .chart-box { background:#0d1017; border:1px solid var(--border); border-radius:8px; padding:10px; }
     .chart-box h3 { margin:0 0 6px; font-size:13px; font-weight:600; }
     canvas { width:100%; height:180px; display:block; }
@@ -666,6 +1137,12 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
       <label>Персонаж
         <select name="character"><option value="">все</option>${characterOptions}</select>
       </label>
+      <label>Состав (comp)
+        <select name="comp"><option value="">все</option>${compOptions}</select>
+      </label>
+      <label>Спот
+        <select name="spot"><option value="">все</option>${spotOptions}</select>
+      </label>
       <label>Метрика графика
         <select name="metric" onchange="this.form.submit()">${metricOptions || '<option value="">нет метрик</option>'}</select>
       </label>
@@ -673,6 +1150,7 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     </form>
   </section>
 
+  ${renderPartyCard(party)}
   ${renderPivotTable("Счётчики за период (сумма)", counterRows)}
   ${renderPivotTable("Гейджи (последние значения)", gaugeRows)}
   <section class="card">
@@ -761,6 +1239,8 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
         if (STATS_CONFIG.kind) params.set("kind", STATS_CONFIG.kind);
         if (STATS_CONFIG.fromTs !== null) params.set("from", String(STATS_CONFIG.fromTs));
         if (STATS_CONFIG.toTs !== null) params.set("to", String(STATS_CONFIG.toTs));
+        if (STATS_CONFIG.comp) params.set("comp", STATS_CONFIG.comp);
+        if (STATS_CONFIG.spot) params.set("spot", STATS_CONFIG.spot);
         try {
           const response = await fetch("/api/series?" + params.toString(), { credentials: "same-origin" });
           const data = await response.json();
@@ -817,18 +1297,24 @@ app.post("/api/ingest", authorizeIngest, (req, res) => {
   res.json({ ok: true, ts: receivedAt, ...result });
 });
 
+function filtersResponse(period: PeriodFilter): Record<string, string | number | null> {
+  return {
+    character: period.character ?? null,
+    scenario: period.scenario ?? null,
+    from: period.fromTs ?? null,
+    to: period.toTs ?? null,
+    comp: period.comp ?? null,
+    spot: period.spot ?? null,
+  };
+}
+
 app.get("/api/summary", authorizeView, (req, res) => {
   const period = parsePeriod(req);
   const summary = getSummary(period);
   res.json({
     ok: true,
     generatedAt: Date.now(),
-    filters: {
-      character: period.character ?? null,
-      scenario: period.scenario ?? null,
-      from: period.fromTs ?? null,
-      to: period.toTs ?? null,
-    },
+    filters: filtersResponse(period),
     ...summary,
   });
 });
@@ -838,13 +1324,21 @@ app.get("/api/sessions", authorizeView, (req, res) => {
   res.json({
     ok: true,
     generatedAt: Date.now(),
-    filters: {
-      character: period.character ?? null,
-      scenario: period.scenario ?? null,
-      from: period.fromTs ?? null,
-      to: period.toTs ?? null,
-    },
+    filters: filtersResponse(period),
     sessions: getSessions(period),
+  });
+});
+
+app.get("/api/party", authorizeView, (req, res) => {
+  const period = parsePeriod(req);
+  const party = getParty(period);
+  res.json({
+    ok: true,
+    generatedAt: Date.now(),
+    filters: filtersResponse(period),
+    availableTags: party.availableTags,
+    totals: party.totals,
+    characters: party.characters,
   });
 });
 
@@ -897,6 +1391,8 @@ app.get("/", authorizeView, (req, res) => {
     fromTs: fromMs,
     toTs: toMs,
     character: firstQueryValue(req.query.character),
+    comp: firstQueryValue(req.query.comp),
+    spot: firstQueryValue(req.query.spot),
   };
   const metric = firstQueryValue(req.query.metric) ?? "gold";
   const fromDate = dateInputValue(fromMs);
