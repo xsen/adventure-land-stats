@@ -79,6 +79,37 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_session_meta_spot ON session_meta (spot);
   CREATE INDEX IF NOT EXISTS idx_session_meta_comp ON session_meta (comp);
+
+  CREATE TABLE IF NOT EXISTS anomalies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character TEXT NOT NULL,
+    session_id TEXT,
+    code TEXT NOT NULL,
+    severity TEXT NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
+    message TEXT NOT NULL,
+    value REAL,
+    threshold REAL,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_anomalies_character_resolved
+    ON anomalies (character, resolved_at);
+  CREATE INDEX IF NOT EXISTS idx_anomalies_last_seen
+    ON anomalies (last_seen_at);
+
+  CREATE TABLE IF NOT EXISTS diag_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    character TEXT NOT NULL,
+    session_id TEXT,
+    type TEXT NOT NULL,
+    detail TEXT,
+    data_json TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_diag_events_ts ON diag_events (ts);
+  CREATE INDEX IF NOT EXISTS idx_diag_events_character_ts
+    ON diag_events (character, ts);
 `);
 
 const sampleColumns = db.prepare("PRAGMA table_info(samples)").all() as Array<{ name: string }>;
@@ -86,6 +117,23 @@ if (!sampleColumns.some((column) => column.name === "session_id")) {
   db.exec("ALTER TABLE samples ADD COLUMN session_id TEXT");
 }
 db.exec("CREATE INDEX IF NOT EXISTS idx_samples_session ON samples (character, session_id, ts)");
+
+type AnomalySeverity = "info" | "warn" | "critical";
+
+interface IngestAnomaly {
+  code: string;
+  severity: AnomalySeverity;
+  message: string;
+  value: number | null;
+  threshold: number | null;
+}
+
+interface IngestDiagEvent {
+  at: number;
+  type: string;
+  detail: string | null;
+  data: Record<string, string | number | boolean> | null;
+}
 
 interface IngestBatch {
   batchId: string;
@@ -96,6 +144,9 @@ interface IngestBatch {
   counters: Record<string, number>;
   gauges: Record<string, number>;
   tags: Record<string, string>;
+  /** null means the field was absent (legacy payload, do not resolve anomalies). */
+  anomalies: IngestAnomaly[] | null;
+  events: IngestDiagEvent[];
 }
 
 interface PeriodFilter {
@@ -178,7 +229,69 @@ function parseTags(value: unknown): Record<string, string> | string {
   return result;
 }
 
-function parseBatch(body: unknown): IngestBatch | string {
+function parseAnomalies(value: unknown): IngestAnomaly[] | string | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value)) return "anomalies must be an array";
+  const result: IngestAnomaly[] = [];
+  for (const raw of value.slice(0, 50)) {
+    if (!isPlainObject(raw)) continue;
+    const code = typeof raw.code === "string" ? raw.code.trim().slice(0, 80) : "";
+    if (!/^[a-zA-Z0-9_.:-]{1,80}$/.test(code)) continue;
+    const severity: AnomalySeverity =
+      raw.severity === "info" || raw.severity === "warn" || raw.severity === "critical"
+        ? raw.severity
+        : "warn";
+    const message = typeof raw.message === "string" ? raw.message.slice(0, 300) : "";
+    const valueNum =
+      typeof raw.value === "number" && Number.isFinite(raw.value) ? raw.value : null;
+    const thresholdNum =
+      typeof raw.threshold === "number" && Number.isFinite(raw.threshold)
+        ? raw.threshold
+        : null;
+    result.push({ code, severity, message, value: valueNum, threshold: thresholdNum });
+  }
+  return result;
+}
+
+function parseDiagData(value: unknown): Record<string, string | number | boolean> | null {
+  if (!isPlainObject(value)) return null;
+  const out: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const [key, raw] of Object.entries(value)) {
+    if (count >= 20) break;
+    if (!/^[a-zA-Z0-9_.:-]{1,40}$/.test(key)) continue;
+    if (typeof raw === "string") {
+      out[key] = raw.slice(0, 120);
+    } else if (typeof raw === "number" && Number.isFinite(raw)) {
+      out[key] = raw;
+    } else if (typeof raw === "boolean") {
+      out[key] = raw;
+    } else {
+      continue;
+    }
+    count++;
+  }
+  return count > 0 ? out : null;
+}
+
+function parseDiagEvents(value: unknown, now: number): IngestDiagEvent[] | string {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return "events must be an array";
+  const result: IngestDiagEvent[] = [];
+  for (const raw of value.slice(0, 60)) {
+    if (!isPlainObject(raw)) continue;
+    const type = typeof raw.type === "string" ? raw.type.trim() : "";
+    if (!/^[a-z][a-z0-9_]{0,39}$/.test(type)) continue;
+    const at =
+      typeof raw.at === "number" && Number.isFinite(raw.at) ? Math.trunc(raw.at) : now;
+    const detail = typeof raw.detail === "string" ? raw.detail.slice(0, 300) : null;
+    const data = parseDiagData(raw.data);
+    result.push({ at, type, detail, data });
+  }
+  return result;
+}
+
+function parseBatch(body: unknown, now = Date.now()): IngestBatch | string {
   if (!isPlainObject(body)) return "body must be a JSON object";
 
   const batchId = typeof body.batchId === "string" ? body.batchId.trim() : "";
@@ -204,14 +317,26 @@ function parseBatch(body: unknown): IngestBatch | string {
   const tags = parseTags(body.tags);
   if (typeof tags === "string") return tags;
 
-  if (Object.keys(counters).length === 0 && Object.keys(gauges).length === 0) {
-    return "batch contains no metrics";
-  }
-
   const sentAt =
     typeof body.sentAt === "number" && Number.isFinite(body.sentAt) ? body.sentAt : null;
 
-  return { batchId, sessionId, character, scenario, sentAt, counters, gauges, tags };
+  const anomalies = parseAnomalies(body.anomalies);
+  if (typeof anomalies === "string") return anomalies;
+
+  const events = parseDiagEvents(body.events, now);
+  if (typeof events === "string") return events;
+
+  const hasDiagnostics =
+    (anomalies !== null && anomalies.length > 0) || events.length > 0;
+  if (
+    Object.keys(counters).length === 0 &&
+    Object.keys(gauges).length === 0 &&
+    !hasDiagnostics
+  ) {
+    return "batch contains no metrics";
+  }
+
+  return { batchId, sessionId, character, scenario, sentAt, counters, gauges, tags, anomalies, events };
 }
 
 const insertBatch = db.prepare(
@@ -231,6 +356,99 @@ const upsertSessionMeta = db.prepare(
      comp = COALESCE(excluded.comp, session_meta.comp),
      updated_at = excluded.updated_at`,
 );
+const insertDiagEvent = db.prepare(
+  `INSERT INTO diag_events (ts, character, session_id, type, detail, data_json)
+   VALUES (?, ?, ?, ?, ?, ?)`,
+);
+const selectActiveAnomaliesForCharacter = db.prepare(
+  `SELECT id, code FROM anomalies
+   WHERE character = ? AND resolved_at IS NULL
+   ORDER BY id DESC`,
+);
+const insertAnomaly = db.prepare(
+  `INSERT INTO anomalies
+     (character, session_id, code, severity, message, value, threshold, first_seen_at, last_seen_at)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+);
+const touchAnomaly = db.prepare(
+  `UPDATE anomalies
+   SET session_id = COALESCE(?, session_id),
+       severity = ?,
+       message = ?,
+       value = ?,
+       threshold = ?,
+       last_seen_at = ?
+   WHERE id = ?`,
+);
+const resolveAnomalyById = db.prepare(
+  `UPDATE anomalies SET resolved_at = ? WHERE id = ?`,
+);
+
+function syncAnomalies(
+  character: string,
+  sessionId: string | null,
+  anomalies: IngestAnomaly[],
+  now: number,
+): void {
+  const existing = selectActiveAnomaliesForCharacter.all(character) as Array<{
+    id: number;
+    code: string;
+  }>;
+  const payloadByCode = new Map<string, IngestAnomaly>();
+  for (const anomaly of anomalies) payloadByCode.set(anomaly.code, anomaly);
+
+  const kept = new Map<string, number>();
+  for (const row of existing) {
+    if (!payloadByCode.has(row.code) || kept.has(row.code)) {
+      resolveAnomalyById.run(now, row.id);
+    } else {
+      kept.set(row.code, row.id);
+    }
+  }
+  for (const [code, anomaly] of payloadByCode) {
+    const activeId = kept.get(code);
+    if (activeId !== undefined) {
+      touchAnomaly.run(
+        sessionId,
+        anomaly.severity,
+        anomaly.message,
+        anomaly.value,
+        anomaly.threshold,
+        now,
+        activeId,
+      );
+    } else {
+      insertAnomaly.run(
+        character,
+        sessionId,
+        code,
+        anomaly.severity,
+        anomaly.message,
+        anomaly.value,
+        anomaly.threshold,
+        now,
+        now,
+      );
+    }
+  }
+}
+
+let lastDiagPruneAt = 0;
+function pruneDiagEvents(now = Date.now(), force = false): void {
+  if (!force && now - lastDiagPruneAt < 60_000) return;
+  lastDiagPruneAt = now;
+  const cutoff = now - 24 * 60 * 60 * 1000;
+  db.prepare("DELETE FROM diag_events WHERE ts < ?").run(cutoff);
+  db.prepare(
+    `DELETE FROM diag_events
+     WHERE id IN (
+       SELECT id FROM (
+         SELECT id, ROW_NUMBER() OVER (PARTITION BY character ORDER BY ts DESC, id DESC) AS rn
+         FROM diag_events
+       ) WHERE rn > 500
+     )`,
+  ).run();
+}
 
 const ingestTx = db.transaction((batch: IngestBatch, receivedAt: number) => {
   const batchResult = insertBatch.run(batch.batchId, receivedAt);
@@ -275,6 +493,19 @@ const ingestTx = db.transaction((batch: IngestBatch, receivedAt: number) => {
       batch.tags.spot ?? null,
       batch.tags.comp ?? null,
       receivedAt,
+    );
+  }
+  if (batch.anomalies !== null) {
+    syncAnomalies(batch.character, batch.sessionId, batch.anomalies, receivedAt);
+  }
+  for (const event of batch.events) {
+    insertDiagEvent.run(
+      event.at,
+      batch.character,
+      batch.sessionId,
+      event.type,
+      event.detail,
+      event.data ? JSON.stringify(event.data) : null,
     );
   }
   return { duplicate: false, inserted };
@@ -875,6 +1106,312 @@ function getParty(period: PeriodFilter): PartyResult {
   return { availableTags, totals, characters };
 }
 
+const STALE_AFTER_MS = 5 * 60_000;
+const ACTIVE_FIGHTER_WINDOW_MS = 5 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+
+interface AnomalyRow {
+  id: number;
+  character: string;
+  session_id: string | null;
+  code: string;
+  severity: AnomalySeverity;
+  message: string;
+  value: number | null;
+  threshold: number | null;
+  first_seen_at: number;
+  last_seen_at: number;
+  resolved_at: number | null;
+}
+
+interface AnomalyView {
+  id?: number;
+  character: string;
+  sessionId?: string | null;
+  code: string;
+  severity: AnomalySeverity;
+  message: string;
+  value: number | null;
+  threshold: number | null;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  resolvedAt: number | null;
+  source: "client" | "server";
+}
+
+interface DiagEventView {
+  id: number;
+  ts: number;
+  character: string;
+  sessionId: string | null;
+  type: string;
+  detail: string | null;
+  data: Record<string, unknown> | null;
+}
+
+interface DiagnosticsReport {
+  hours: number;
+  active: AnomalyView[];
+  recent: AnomalyView[];
+  recentEvents: DiagEventView[];
+  summary: {
+    critical: number;
+    warn: number;
+    info: number;
+    activeCount: number;
+    activeFighters: number;
+    staleCharacters: number;
+  };
+}
+
+function mapAnomalyRow(row: AnomalyRow): AnomalyView {
+  return {
+    id: row.id,
+    character: row.character,
+    sessionId: row.session_id,
+    code: row.code,
+    severity: row.severity,
+    message: row.message,
+    value: row.value,
+    threshold: row.threshold,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    resolvedAt: row.resolved_at,
+    source: "client",
+  };
+}
+
+function parseEventData(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function getServerDerivedAnomalies(
+  now: number,
+  characterFilter?: string,
+): { anomalies: AnomalyView[]; activeFighters: number; staleCharacters: number } {
+  const since24 = now - DAY_MS;
+  const activityRows = db
+    .prepare(
+      `SELECT character, MAX(ts) AS lastTs
+       FROM samples
+       WHERE ts >= ?
+       GROUP BY character
+       ORDER BY character`,
+    )
+    .all(since24) as Array<{ character: string; lastTs: number }>;
+  if (activityRows.length === 0) {
+    return { anomalies: [], activeFighters: 0, staleCharacters: 0 };
+  }
+
+  const metaRows = db
+    .prepare(
+      `SELECT sm.character, sm.role, sm.ctype, sm.updated_at
+       FROM session_meta sm
+       JOIN (
+         SELECT character, MAX(updated_at) AS max_updated
+         FROM session_meta
+         GROUP BY character
+       ) latest
+         ON latest.character = sm.character AND latest.max_updated = sm.updated_at`,
+    )
+    .all() as Array<{
+    character: string;
+    role: string | null;
+    ctype: string | null;
+    updated_at: number;
+  }>;
+  const metaByCharacter = new Map<string, { role: string | null; ctype: string | null }>();
+  for (const row of metaRows) {
+    metaByCharacter.set(row.character, { role: row.role, ctype: row.ctype });
+  }
+
+  const gaugeRows = db
+    .prepare(
+      `SELECT DISTINCT character, metric
+       FROM samples
+       WHERE ts >= ? AND kind = 'gauge'
+         AND metric IN ('xp_per_hour', 'merchant_xp_per_hour')`,
+    )
+    .all(since24) as Array<{ character: string; metric: string }>;
+  const xpChars = new Set<string>();
+  const merchantXpChars = new Set<string>();
+  for (const row of gaugeRows) {
+    if (row.metric === "xp_per_hour") xpChars.add(row.character);
+    else merchantXpChars.add(row.character);
+  }
+
+  const anomalies: AnomalyView[] = [];
+  let activeFighters = 0;
+  let staleCharacters = 0;
+  const activeCutoff = now - ACTIVE_FIGHTER_WINDOW_MS;
+  for (const row of activityRows) {
+    const meta = metaByCharacter.get(row.character);
+    const isMerchant =
+      meta?.role === "merchant" ||
+      meta?.ctype === "merchant" ||
+      (merchantXpChars.has(row.character) && !xpChars.has(row.character));
+    if (row.lastTs >= activeCutoff && !isMerchant) activeFighters++;
+    const age = Math.max(0, now - row.lastTs);
+    if (age > STALE_AFTER_MS) {
+      staleCharacters++;
+      anomalies.push({
+        character: row.character,
+        code: "stale_character",
+        severity: "warn",
+        message: `Нет данных от ${row.character} ${Math.round(age / 60_000)} мин`,
+        value: age,
+        threshold: STALE_AFTER_MS,
+        firstSeenAt: row.lastTs,
+        lastSeenAt: row.lastTs,
+        resolvedAt: null,
+        source: "server",
+      });
+    }
+  }
+  if (activeFighters < 3) {
+    anomalies.push({
+      character: "*",
+      code: "active_fighters_low",
+      severity: "warn",
+      message: `Активных бойцов: ${activeFighters} (ожидается 3)`,
+      value: activeFighters,
+      threshold: 3,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      resolvedAt: null,
+      source: "server",
+    });
+  }
+  return {
+    anomalies: characterFilter
+      ? anomalies.filter((a) => a.character === characterFilter)
+      : anomalies,
+    activeFighters,
+    staleCharacters,
+  };
+}
+
+function getDiagnosticsReport(options: {
+  hours: number;
+  character?: string;
+  type?: string;
+  active?: boolean | null;
+  now?: number;
+}): DiagnosticsReport {
+  const now = options.now ?? Date.now();
+  const hours = Math.min(168, Math.max(1, Math.floor(options.hours)));
+  const cutoff = now - hours * 60 * 60 * 1000;
+  const character = options.character;
+  const activeFilter = options.active ?? null;
+
+  const activeFilters: string[] = ["resolved_at IS NULL"];
+  const activeParams: unknown[] = [];
+  if (character) {
+    activeFilters.push("character = ?");
+    activeParams.push(character);
+  }
+  const clientActiveRows = db
+    .prepare(
+      `SELECT id, character, session_id, code, severity, message, value, threshold,
+              first_seen_at, last_seen_at, resolved_at
+       FROM anomalies
+       WHERE ${activeFilters.join(" AND ")}
+       ORDER BY last_seen_at DESC, id DESC`,
+    )
+    .all(...activeParams) as AnomalyRow[];
+
+  const recentFilters: string[] = ["resolved_at IS NOT NULL", "resolved_at >= ?"];
+  const recentParams: unknown[] = [cutoff];
+  if (character) {
+    recentFilters.push("character = ?");
+    recentParams.push(character);
+  }
+  const recentRows = db
+    .prepare(
+      `SELECT id, character, session_id, code, severity, message, value, threshold,
+              first_seen_at, last_seen_at, resolved_at
+       FROM anomalies
+       WHERE ${recentFilters.join(" AND ")}
+       ORDER BY resolved_at DESC, id DESC
+       LIMIT 100`,
+    )
+    .all(...recentParams) as AnomalyRow[];
+
+  const eventFilters: string[] = ["ts >= ?"];
+  const eventParams: unknown[] = [cutoff];
+  if (character) {
+    eventFilters.push("character = ?");
+    eventParams.push(character);
+  }
+  if (options.type) {
+    eventFilters.push("type = ?");
+    eventParams.push(options.type);
+  }
+  const eventRows = db
+    .prepare(
+      `SELECT id, ts, character, session_id, type, detail, data_json
+       FROM diag_events
+       WHERE ${eventFilters.join(" AND ")}
+       ORDER BY ts DESC, id DESC
+       LIMIT 50`,
+    )
+    .all(...eventParams) as Array<{
+    id: number;
+    ts: number;
+    character: string;
+    session_id: string | null;
+    type: string;
+    detail: string | null;
+    data_json: string | null;
+  }>;
+
+  const serverDerived = getServerDerivedAnomalies(now, character);
+  const active: AnomalyView[] =
+    activeFilter === false
+      ? []
+      : [...clientActiveRows.map(mapAnomalyRow), ...serverDerived.anomalies];
+  active.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  const recent = activeFilter === true ? [] : recentRows.map(mapAnomalyRow);
+  const recentEvents: DiagEventView[] = eventRows.map((row) => ({
+    id: row.id,
+    ts: row.ts,
+    character: row.character,
+    sessionId: row.session_id,
+    type: row.type,
+    detail: row.detail,
+    data: parseEventData(row.data_json),
+  }));
+
+  let critical = 0;
+  let warn = 0;
+  let info = 0;
+  for (const anomaly of active) {
+    if (anomaly.severity === "critical") critical++;
+    else if (anomaly.severity === "warn") warn++;
+    else info++;
+  }
+  return {
+    hours,
+    active,
+    recent,
+    recentEvents,
+    summary: {
+      critical,
+      warn,
+      info,
+      activeCount: active.length,
+      activeFighters: serverDerived.activeFighters,
+      staleCharacters: serverDerived.staleCharacters,
+    },
+  };
+}
+
 function escapeHtml(value: unknown): string {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -991,6 +1528,50 @@ function renderPartyCard(party: PartyResult): string {
   </section>`;
 }
 
+function renderDiagnosticsCard(diag: DiagnosticsReport): string {
+  const summary = diag.summary;
+  const problems = summary.critical + summary.warn;
+  const badgeClass =
+    problems === 0 ? "badge-ok" : summary.critical > 0 ? "badge-critical" : "badge-warn";
+  const badgeText = problems === 0 ? "OK" : String(problems);
+  const activeRows = diag.active
+    .map(
+      (a) => `<div class="diag-row">
+        <span class="sev sev-${escapeHtml(a.severity)}">${escapeHtml(a.severity)}</span>
+        <span class="diag-char">${escapeHtml(a.character)}</span>
+        <span class="mono">${escapeHtml(a.code)}</span>
+        <span class="diag-msg">${escapeHtml(a.message)}</span>
+        <span class="muted mono">${formatUtc(a.lastSeenAt)}</span>
+      </div>`,
+    )
+    .join("");
+  const eventRows = diag.recentEvents
+    .slice(0, 30)
+    .map(
+      (e) => `<tr>
+        <td class="mono">${formatUtc(e.ts)}</td>
+        <td>${escapeHtml(e.character)}</td>
+        <td class="mono">${escapeHtml(e.type)}</td>
+        <td>${escapeHtml(e.detail ?? "")}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<section class="card diag-card" id="diagnostics-card">
+    <h2>Диагностика и аномалии
+      <span id="diag-badge" class="badge ${badgeClass}">${badgeText}</span>
+      <span class="muted small" id="diag-summary">бойцов: ${summary.activeFighters} · устаревших: ${summary.staleCharacters} · всего: ${summary.activeCount}</span>
+    </h2>
+    <div id="diag-active" class="diag-list">${activeRows || '<p class="muted">Активных аномалий нет</p>'}</div>
+    <details class="diag-details">
+      <summary>Последние события (<span id="diag-events-count">${diag.recentEvents.length}</span>)</summary>
+      <div class="diag-events" id="diag-events">
+        ${eventRows ? `<table><thead><tr><th>Время (UTC)</th><th>Персонаж</th><th>Тип</th><th>Детали</th></tr></thead><tbody>${eventRows}</tbody></table>` : '<p class="muted">Нет событий за выбранный период</p>'}
+      </div>
+    </details>
+    <p class="muted small">Обновляется каждые 30 с (Cave readiness — только информация, автовход отключён).</p>
+  </section>`;
+}
+
 function renderPivotTable(
   title: string,
   rows: Array<{ character: string; metric: string; value: number }>,
@@ -1072,6 +1653,10 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
   const summary = getSummary(period);
   const sessions = getSessions(period);
   const party = getParty(period);
+  const diagnostics = getDiagnosticsReport({
+    hours: 1,
+    character: period.character ?? undefined,
+  });
 
   const characters = Array.from(
     new Set([
@@ -1158,6 +1743,23 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     .kpi .value { font-size:18px; font-weight:650; margin-top:2px; font-variant-numeric:tabular-nums; }
     .party-card h2 .small { margin-left:8px; }
     .party-table td { font-size:12px; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:700; margin-left:8px; vertical-align:middle; }
+    .badge-ok { background:#12351f; color:#6ee7a0; border:1px solid #1f6b3f; }
+    .badge-warn { background:#3a2a10; color:#f6c177; border:1px solid #7a551b; }
+    .badge-critical { background:#3b1418; color:#ff8a8a; border:1px solid #7f232b; }
+    .diag-card h2 .small { margin-left:8px; }
+    .diag-list { display:flex; flex-direction:column; gap:6px; margin-bottom:10px; }
+    .diag-row { display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; background:#0d1017; border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:12px; }
+    .diag-char { font-weight:600; }
+    .diag-msg { flex:1 1 220px; }
+    .sev { font-size:11px; font-weight:700; text-transform:uppercase; padding:1px 6px; border-radius:4px; }
+    .sev-info { background:#17263d; color:#8ec5ff; }
+    .sev-warn { background:#3a2a10; color:#f6c177; }
+    .sev-critical { background:#3b1418; color:#ff8a8a; }
+    .diag-details summary { cursor:pointer; color:var(--muted); font-size:13px; margin:4px 0 8px; }
+    .diag-events { max-height:240px; overflow:auto; border:1px solid var(--border); border-radius:6px; }
+    .diag-events table { font-size:12px; }
+    .diag-events th { position:sticky; top:0; background:var(--card); }
     .chart-box { background:#0d1017; border:1px solid var(--border); border-radius:8px; padding:10px; }
     .chart-box h3 { margin:0 0 6px; font-size:13px; font-weight:600; }
     canvas { width:100%; height:180px; display:block; }
@@ -1186,6 +1788,7 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
   </section>
 
   ${renderPartyCard(party)}
+  ${renderDiagnosticsCard(diagnostics)}
   ${renderPivotTable("Счётчики за период (сумма)", counterRows)}
   ${renderPivotTable("Гейджи (последние значения)", gaugeRows)}
   <section class="card">
@@ -1196,6 +1799,7 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
 
   <script>
     const STATS_CONFIG = ${JSON.stringify(chartConfig).replaceAll("<", "\\u003c")};
+    const DIAG_FILTER = ${JSON.stringify({ character: period.character ?? null })};
     function drawChart(canvas, samples) {
       const dpr = window.devicePixelRatio || 1;
       const width = canvas.clientWidth || 600;
@@ -1286,6 +1890,63 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
       }
     }
     loadCharts();
+    function diagEsc(v) {
+      return String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, function (c) {
+        return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+      });
+    }
+    function diagTime(ts) {
+      try { return new Date(ts).toISOString().replace("T", " ").slice(0, 19); } catch (e) { return ""; }
+    }
+    function renderDiagnostics(d) {
+      const summary = d.summary || {};
+      const problems = (summary.critical || 0) + (summary.warn || 0);
+      const badge = document.getElementById("diag-badge");
+      if (badge) {
+        badge.textContent = problems === 0 ? "OK" : String(problems);
+        badge.className = "badge " + (problems === 0 ? "badge-ok" : (summary.critical > 0 ? "badge-critical" : "badge-warn"));
+      }
+      const summaryEl = document.getElementById("diag-summary");
+      if (summaryEl) {
+        summaryEl.textContent = "бойцов: " + (summary.activeFighters || 0) + " · устаревших: " + (summary.staleCharacters || 0) + " · всего: " + (summary.activeCount || 0);
+      }
+      const activeEl = document.getElementById("diag-active");
+      if (activeEl) {
+        const rows = (d.active || []).map(function (a) {
+          return '<div class="diag-row"><span class="sev sev-' + diagEsc(a.severity) + '">' + diagEsc(a.severity) + '</span>' +
+            '<span class="diag-char">' + diagEsc(a.character) + '</span>' +
+            '<span class="mono">' + diagEsc(a.code) + '</span>' +
+            '<span class="diag-msg">' + diagEsc(a.message) + '</span>' +
+            '<span class="muted mono">' + diagTime(a.lastSeenAt) + '</span></div>';
+        }).join("");
+        activeEl.innerHTML = rows || '<p class="muted">Активных аномалий нет</p>';
+      }
+      const events = d.recentEvents || [];
+      const countEl = document.getElementById("diag-events-count");
+      if (countEl) countEl.textContent = String(events.length);
+      const eventsEl = document.getElementById("diag-events");
+      if (eventsEl) {
+        const rows = events.slice(0, 30).map(function (e) {
+          return "<tr><td class=\"mono\">" + diagTime(e.ts) + "</td><td>" + diagEsc(e.character) + "</td><td class=\"mono\">" + diagEsc(e.type) + "</td><td>" + diagEsc(e.detail || "") + "</td></tr>";
+        }).join("");
+        eventsEl.innerHTML = rows
+          ? '<table><thead><tr><th>Время (UTC)</th><th>Персонаж</th><th>Тип</th><th>Детали</th></tr></thead><tbody>' + rows + "</tbody></table>"
+          : '<p class="muted">Нет событий за выбранный период</p>';
+      }
+    }
+    async function loadDiagnostics() {
+      const params = new URLSearchParams({ hours: "1" });
+      if (DIAG_FILTER.character) params.set("character", DIAG_FILTER.character);
+      try {
+        const response = await fetch("/api/anomalies?" + params.toString(), { credentials: "same-origin" });
+        if (!response.ok) return;
+        renderDiagnostics(await response.json());
+      } catch (err) {
+        // keep previous card content
+      }
+    }
+    loadDiagnostics();
+    setInterval(loadDiagnostics, 30000);
   </script>
 </body>
 </html>`;
@@ -1321,14 +1982,15 @@ app.get("/health", (_req, res) => {
 });
 
 app.post("/api/ingest", authorizeIngest, (req, res) => {
-  const parsed = parseBatch(req.body);
+  const receivedAt = Date.now();
+  const parsed = parseBatch(req.body, receivedAt);
   if (typeof parsed === "string") {
     res.status(400).json({ ok: false, error: parsed });
     return;
   }
 
-  const receivedAt = Date.now();
   const result = ingestTx(parsed, receivedAt);
+  pruneDiagEvents(receivedAt);
   res.json({ ok: true, ts: receivedAt, ...result });
 });
 
@@ -1374,6 +2036,26 @@ app.get("/api/party", authorizeView, (req, res) => {
     availableTags: party.availableTags,
     totals: party.totals,
     characters: party.characters,
+  });
+});
+
+app.get("/api/anomalies", authorizeView, (req, res) => {
+  const hoursRaw = firstQueryValue(req.query.hours);
+  const hoursParsed = hoursRaw ? Number.parseInt(hoursRaw, 10) : 1;
+  const hours = Number.isFinite(hoursParsed) ? Math.min(168, Math.max(1, hoursParsed)) : 1;
+  const character = firstQueryValue(req.query.character);
+  const type = firstQueryValue(req.query.type);
+  const activeRaw = firstQueryValue(req.query.active);
+  const active = activeRaw === "1" ? true : activeRaw === "0" ? false : null;
+  const report = getDiagnosticsReport({ hours, character, type, active });
+  res.json({
+    ok: true,
+    generatedAt: Date.now(),
+    filters: { hours, character: character ?? null, type: type ?? null, active },
+    active: report.active,
+    recent: report.recent,
+    recentEvents: report.recentEvents,
+    summary: report.summary,
   });
 });
 
@@ -1466,6 +2148,7 @@ function cleanupOldSamples(): void {
          AND s.session_id = session_meta.session_id
      )`,
   ).run();
+  pruneDiagEvents(Date.now(), true);
   if (samples.changes > 0) {
     console.log(`[retention] removed ${samples.changes} samples older than ${RETENTION_DAYS}d`);
   }
