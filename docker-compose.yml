@@ -1,0 +1,21 @@
+services:
+  stats:
+    build: .
+    image: adventure-land-stats:latest
+    container_name: adventure-land-stats
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: 3000
+      DB_PATH: /data/stats.db
+    ports:
+      - "127.0.0.1:${STATS_HOST_PORT:-3000}:3000"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
