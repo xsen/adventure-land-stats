@@ -110,6 +110,27 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_diag_events_ts ON diag_events (ts);
   CREATE INDEX IF NOT EXISTS idx_diag_events_character_ts
     ON diag_events (character, ts);
+
+  CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    character TEXT NOT NULL,
+    session_id TEXT,
+    kind TEXT NOT NULL,
+    item TEXT NOT NULL,
+    level INTEGER NOT NULL DEFAULT 0,
+    qty INTEGER NOT NULL DEFAULT 1,
+    unit_price REAL NOT NULL,
+    total_price REAL NOT NULL,
+    item_value REAL NOT NULL,
+    cost_basis REAL,
+    realized_pnl REAL,
+    estimated_xp REAL NOT NULL,
+    partner TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_trades_ts ON trades (ts);
+  CREATE INDEX IF NOT EXISTS idx_trades_character_ts
+    ON trades (character, ts);
 `);
 
 const sampleColumns = db.prepare("PRAGMA table_info(samples)").all() as Array<{ name: string }>;
@@ -135,6 +156,21 @@ interface IngestDiagEvent {
   data: Record<string, string | number | boolean> | null;
 }
 
+interface IngestTrade {
+  ts: number;
+  kind: string;
+  item: string;
+  level: number;
+  qty: number;
+  unitPrice: number;
+  totalPrice: number;
+  itemValue: number;
+  costBasis: number | null;
+  realizedPnl: number | null;
+  estimatedXp: number;
+  partner: string | null;
+}
+
 interface IngestBatch {
   batchId: string;
   sessionId: string | null;
@@ -147,6 +183,7 @@ interface IngestBatch {
   /** null means the field was absent (legacy payload, do not resolve anomalies). */
   anomalies: IngestAnomaly[] | null;
   events: IngestDiagEvent[];
+  trades: IngestTrade[];
 }
 
 interface PeriodFilter {
@@ -291,6 +328,77 @@ function parseDiagEvents(value: unknown, now: number): IngestDiagEvent[] | strin
   return result;
 }
 
+const TRADE_KINDS = new Set([
+  "trade_buy",
+  "trade_sell",
+  "stand_sale",
+  "npc_sell_resale",
+  "merrit_parcel",
+]);
+
+function parseTrades(value: unknown, now: number): IngestTrade[] | string {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return "trades must be an array";
+  const result: IngestTrade[] = [];
+  for (const raw of value.slice(0, 50)) {
+    if (!isPlainObject(raw)) continue;
+    const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+    if (!TRADE_KINDS.has(kind)) continue;
+    const item = typeof raw.item === "string" ? raw.item.trim().slice(0, 80) : "";
+    if (!item) continue;
+    const rawTs =
+      typeof raw.at === "number" && Number.isFinite(raw.at)
+        ? raw.at
+        : typeof raw.ts === "number" && Number.isFinite(raw.ts)
+          ? raw.ts
+          : now;
+    const ts = Math.max(0, Math.trunc(rawTs));
+    const levelRaw = Number(raw.level);
+    const level = Number.isFinite(levelRaw)
+      ? Math.min(12, Math.max(0, Math.floor(levelRaw)))
+      : 0;
+    const qtyRaw = Number(raw.qty);
+    const qty = Number.isFinite(qtyRaw)
+      ? Math.min(9999, Math.max(1, Math.floor(qtyRaw)))
+      : 1;
+    const num = (v: unknown, fallback = 0): number => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(1e12, Math.max(0, n));
+    };
+    const unitPrice = num(raw.unitPrice);
+    const totalPrice =
+      raw.totalPrice === undefined ? unitPrice * qty : num(raw.totalPrice, unitPrice * qty);
+    const itemValue = num(raw.itemValue);
+    const estimatedXp = num(raw.estimatedXp);
+    const nullableNum = (v: unknown): number | null => {
+      if (v === null || v === undefined) return null;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return null;
+      return Math.min(1e12, Math.max(-1e12, n));
+    };
+    const partner =
+      typeof raw.partner === "string" && raw.partner.trim()
+        ? raw.partner.trim().slice(0, 80)
+        : null;
+    result.push({
+      ts,
+      kind,
+      item,
+      level,
+      qty,
+      unitPrice,
+      totalPrice,
+      itemValue,
+      costBasis: nullableNum(raw.costBasis),
+      realizedPnl: nullableNum(raw.realizedPnl),
+      estimatedXp,
+      partner,
+    });
+  }
+  return result;
+}
+
 function parseBatch(body: unknown, now = Date.now()): IngestBatch | string {
   if (!isPlainObject(body)) return "body must be a JSON object";
 
@@ -326,8 +434,13 @@ function parseBatch(body: unknown, now = Date.now()): IngestBatch | string {
   const events = parseDiagEvents(body.events, now);
   if (typeof events === "string") return events;
 
+  const trades = parseTrades(body.trades, now);
+  if (typeof trades === "string") return trades;
+
   const hasDiagnostics =
-    (anomalies !== null && anomalies.length > 0) || events.length > 0;
+    (anomalies !== null && anomalies.length > 0) ||
+    events.length > 0 ||
+    trades.length > 0;
   if (
     Object.keys(counters).length === 0 &&
     Object.keys(gauges).length === 0 &&
@@ -336,7 +449,7 @@ function parseBatch(body: unknown, now = Date.now()): IngestBatch | string {
     return "batch contains no metrics";
   }
 
-  return { batchId, sessionId, character, scenario, sentAt, counters, gauges, tags, anomalies, events };
+  return { batchId, sessionId, character, scenario, sentAt, counters, gauges, tags, anomalies, events, trades };
 }
 
 const insertBatch = db.prepare(
@@ -359,6 +472,12 @@ const upsertSessionMeta = db.prepare(
 const insertDiagEvent = db.prepare(
   `INSERT INTO diag_events (ts, character, session_id, type, detail, data_json)
    VALUES (?, ?, ?, ?, ?, ?)`,
+);
+const insertTrade = db.prepare(
+  `INSERT INTO trades
+     (ts, character, session_id, kind, item, level, qty, unit_price, total_price,
+      item_value, cost_basis, realized_pnl, estimated_xp, partner)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 );
 const selectActiveAnomaliesForCharacter = db.prepare(
   `SELECT id, code FROM anomalies
@@ -506,6 +625,24 @@ const ingestTx = db.transaction((batch: IngestBatch, receivedAt: number) => {
       event.type,
       event.detail,
       event.data ? JSON.stringify(event.data) : null,
+    );
+  }
+  for (const trade of batch.trades) {
+    insertTrade.run(
+      trade.ts,
+      batch.character,
+      batch.sessionId,
+      trade.kind,
+      trade.item,
+      trade.level,
+      trade.qty,
+      trade.unitPrice,
+      trade.totalPrice,
+      trade.itemValue,
+      trade.costBasis,
+      trade.realizedPnl,
+      trade.estimatedXp,
+      trade.partner,
     );
   }
   return { duplicate: false, inserted };
@@ -1412,6 +1549,217 @@ function getDiagnosticsReport(options: {
   };
 }
 
+interface TradeView {
+  id: number;
+  ts: number;
+  character: string;
+  sessionId: string | null;
+  kind: string;
+  item: string;
+  level: number;
+  qty: number;
+  unitPrice: number;
+  totalPrice: number;
+  itemValue: number;
+  costBasis: number | null;
+  realizedPnl: number | null;
+  estimatedXp: number;
+  partner: string | null;
+}
+
+interface TradesSummary {
+  count: number;
+  buyCount: number;
+  sellCount: number;
+  volume: number;
+  buySpend: number;
+  sellRevenue: number;
+  realizedPnl: number;
+  estimatedXp: number;
+  xpPer1kLoss: number;
+}
+
+interface TradesReport {
+  hours: number;
+  summary: TradesSummary;
+  trades: TradeView[];
+}
+
+function getTradesReport(options: {
+  hours: number;
+  character?: string;
+  kind?: string;
+  now?: number;
+}): TradesReport {
+  const now = options.now ?? Date.now();
+  const hours = Math.min(168, Math.max(1, Math.floor(options.hours)));
+  const cutoff = now - hours * 60 * 60 * 1000;
+  const filters: string[] = ["ts >= ?"];
+  const params: unknown[] = [cutoff];
+  if (options.character) {
+    filters.push("character = ?");
+    params.push(options.character);
+  }
+  if (options.kind) {
+    filters.push("kind = ?");
+    params.push(options.kind);
+  }
+  const where = filters.join(" AND ");
+  const agg = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS count,
+         COALESCE(SUM(CASE WHEN kind = 'trade_buy' THEN 1 ELSE 0 END), 0) AS buyCount,
+         COALESCE(SUM(CASE WHEN kind IN ('trade_sell', 'stand_sale', 'npc_sell_resale') THEN 1 ELSE 0 END), 0) AS sellCount,
+         COALESCE(SUM(total_price), 0) AS volume,
+         COALESCE(SUM(CASE WHEN kind = 'trade_buy' THEN total_price ELSE 0 END), 0) AS buySpend,
+         COALESCE(SUM(CASE WHEN kind IN ('trade_sell', 'stand_sale', 'npc_sell_resale') THEN total_price ELSE 0 END), 0) AS sellRevenue,
+         COALESCE(SUM(COALESCE(realized_pnl, 0)), 0) AS realizedPnl,
+         COALESCE(SUM(estimated_xp), 0) AS estimatedXp,
+         COALESCE(SUM(CASE WHEN kind = 'trade_buy' THEN MAX(0, total_price - item_value * qty) ELSE 0 END), 0) AS netLoss
+       FROM trades
+       WHERE ${where}`,
+    )
+    .get(...params) as {
+    count: number;
+    buyCount: number;
+    sellCount: number;
+    volume: number;
+    buySpend: number;
+    sellRevenue: number;
+    realizedPnl: number;
+    estimatedXp: number;
+    netLoss: number;
+  };
+  const netLoss = Number(agg.netLoss ?? 0);
+  const estimatedXp = Number(agg.estimatedXp ?? 0);
+  const xpPer1kLoss =
+    netLoss > 0 ? Math.round((estimatedXp / netLoss) * 1000 * 100) / 100 : 0;
+
+  const rows = db
+    .prepare(
+      `SELECT id, ts, character, session_id, kind, item, level, qty, unit_price,
+              total_price, item_value, cost_basis, realized_pnl, estimated_xp, partner
+       FROM trades
+       WHERE ${where}
+       ORDER BY ts DESC, id DESC
+       LIMIT 100`,
+    )
+    .all(...params) as Array<{
+    id: number;
+    ts: number;
+    character: string;
+    session_id: string | null;
+    kind: string;
+    item: string;
+    level: number;
+    qty: number;
+    unit_price: number;
+    total_price: number;
+    item_value: number;
+    cost_basis: number | null;
+    realized_pnl: number | null;
+    estimated_xp: number;
+    partner: string | null;
+  }>;
+
+  return {
+    hours,
+    summary: {
+      count: Number(agg.count ?? 0),
+      buyCount: Number(agg.buyCount ?? 0),
+      sellCount: Number(agg.sellCount ?? 0),
+      volume: Number(agg.volume ?? 0),
+      buySpend: Number(agg.buySpend ?? 0),
+      sellRevenue: Number(agg.sellRevenue ?? 0),
+      realizedPnl: Number(agg.realizedPnl ?? 0),
+      estimatedXp,
+      xpPer1kLoss,
+    },
+    trades: rows.map((row) => ({
+      id: row.id,
+      ts: row.ts,
+      character: row.character,
+      sessionId: row.session_id,
+      kind: row.kind,
+      item: row.item,
+      level: row.level,
+      qty: row.qty,
+      unitPrice: row.unit_price,
+      totalPrice: row.total_price,
+      itemValue: row.item_value,
+      costBasis: row.cost_basis,
+      realizedPnl: row.realized_pnl,
+      estimatedXp: row.estimated_xp,
+      partner: row.partner,
+    })),
+  };
+}
+
+function renderTradesCard(report: TradesReport): string {
+  return `<section class="card trades-card" id="trades-card">
+    <h2>Торговля и PnL <span class="muted small">за ${report.hours}ч</span></h2>
+    <div id="trades-card-body">${renderTradesBody(report)}</div>
+    <p class="muted small">Обновляется каждые 30 с</p>
+  </section>`;
+}
+
+function renderTradesBody(report: TradesReport): string {
+  const s = report.summary;
+  const kpi = (label: string, value: string, cls = ""): string =>
+    `<div class="kpi"><div class="label">${escapeHtml(label)}</div><div class="value ${cls}">${escapeHtml(value)}</div></div>`;
+  const signed = (v: number): string => `${v >= 0 ? "+" : ""}${formatNumber(v)}`;
+  const pnlClass = s.realizedPnl >= 0 ? "pnl-pos" : "pnl-neg";
+  const kpis = [
+    kpi("Сделок", formatNumber(s.count)),
+    kpi("Buy / Sell", `${formatNumber(s.buyCount)} / ${formatNumber(s.sellCount)}`),
+    kpi("Volume", formatNumber(s.volume)),
+    kpi("Buy Spend", formatNumber(s.buySpend)),
+    kpi("Sell Revenue", formatNumber(s.sellRevenue)),
+    kpi("Realized PnL", signed(s.realizedPnl), pnlClass),
+    kpi("Estimated XP", formatNumber(s.estimatedXp)),
+    kpi("XP / 1k Loss", formatNumber(s.xpPer1kLoss)),
+  ].join("");
+  const rows = report.trades
+    .slice(0, 30)
+    .map((t) => {
+      const realized =
+        t.realizedPnl === null
+          ? "—"
+          : signed(t.realizedPnl);
+      const cls =
+        t.realizedPnl !== null && t.realizedPnl < 0
+          ? "num pnl-neg"
+          : t.realizedPnl !== null && t.realizedPnl > 0
+            ? "num pnl-pos"
+            : "num";
+      return `<tr>
+        <td class="mono">${formatUtc(t.ts)}</td>
+        <td>${escapeHtml(t.character)}</td>
+        <td class="mono">${escapeHtml(t.kind)}</td>
+        <td>${escapeHtml(t.item)}${t.level ? `+${t.level}` : ""}</td>
+        <td class="num">${formatNumber(t.qty)}</td>
+        <td class="num">${formatNumber(t.unitPrice)}</td>
+        <td class="num">${formatNumber(t.totalPrice)}</td>
+        <td class="${cls}">${realized}</td>
+        <td class="num">${formatNumber(t.estimatedXp)}</td>
+        <td>${escapeHtml(t.partner ?? "")}</td>
+      </tr>`;
+    })
+    .join("");
+  const table = rows
+    ? `<div class="table-wrap trades-scroll"><table>
+        <thead><tr>
+          <th>Время (UTC)</th><th>Персонаж</th><th>Тип</th><th>Предмет</th>
+          <th class="num">Кол-во</th><th class="num">Цена</th><th class="num">Сумма</th>
+          <th class="num">PnL</th><th class="num">Est. XP</th><th>Партнёр</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`
+    : `<p class="muted">Сделок за период нет</p>`;
+  return `${kpis}${table}<p class="muted small">XP / 1k Loss = estimated XP на 1000g переплаты над item_value по trade_buy.</p>`;
+}
+
 function escapeHtml(value: unknown): string {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -1657,6 +2005,10 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     hours: 1,
     character: period.character ?? undefined,
   });
+  const tradesReport = getTradesReport({
+    hours: 24,
+    character: period.character ?? undefined,
+  });
 
   const characters = Array.from(
     new Set([
@@ -1760,6 +2112,11 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     .diag-events { max-height:240px; overflow:auto; border:1px solid var(--border); border-radius:6px; }
     .diag-events table { font-size:12px; }
     .diag-events th { position:sticky; top:0; background:var(--card); }
+    .trades-card h2 .small { margin-left:8px; }
+    .trades-scroll { max-height:280px; overflow:auto; border:1px solid var(--border); border-radius:6px; }
+    .trades-scroll th { position:sticky; top:0; background:var(--card); }
+    .pnl-pos { color:#6ee7a0; }
+    .pnl-neg { color:#ff8a8a; }
     .chart-box { background:#0d1017; border:1px solid var(--border); border-radius:8px; padding:10px; }
     .chart-box h3 { margin:0 0 6px; font-size:13px; font-weight:600; }
     canvas { width:100%; height:180px; display:block; }
@@ -1789,6 +2146,7 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
 
   ${renderPartyCard(party)}
   ${renderDiagnosticsCard(diagnostics)}
+  ${renderTradesCard(tradesReport)}
   ${renderPivotTable("Счётчики за период (сумма)", counterRows)}
   ${renderPivotTable("Гейджи (последние значения)", gaugeRows)}
   <section class="card">
@@ -1800,6 +2158,7 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
   <script>
     const STATS_CONFIG = ${JSON.stringify(chartConfig).replaceAll("<", "\\u003c")};
     const DIAG_FILTER = ${JSON.stringify({ character: period.character ?? null }).replaceAll("<", "\\u003c")};
+    const TRADES_FILTER = ${JSON.stringify({ character: period.character ?? null }).replaceAll("<", "\\u003c")};
     function drawChart(canvas, samples) {
       const dpr = window.devicePixelRatio || 1;
       const width = canvas.clientWidth || 600;
@@ -1947,6 +2306,58 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     }
     loadDiagnostics();
     setInterval(loadDiagnostics, 30000);
+    function tradeFmt(v) {
+      const n = Number(v || 0);
+      if (!isFinite(n)) return "0";
+      return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+    }
+    function tradeSigned(v) {
+      const n = Number(v || 0);
+      return (n >= 0 ? "+" : "") + tradeFmt(n);
+    }
+    function renderTradesBody(d) {
+      const s = d.summary || {};
+      const pnl = Number(s.realizedPnl || 0);
+      const kpi = function (label, value, cls) {
+        return '<div class="kpi"><div class="label">' + diagEsc(label) + '</div><div class="value ' + (cls || "") + '">' + diagEsc(value) + '</div></div>';
+      };
+      const kpis = [
+        kpi("Сделок", tradeFmt(s.count)),
+        kpi("Buy / Sell", tradeFmt(s.buyCount) + " / " + tradeFmt(s.sellCount)),
+        kpi("Volume", tradeFmt(s.volume)),
+        kpi("Buy Spend", tradeFmt(s.buySpend)),
+        kpi("Sell Revenue", tradeFmt(s.sellRevenue)),
+        kpi("Realized PnL", tradeSigned(pnl), pnl >= 0 ? "pnl-pos" : "pnl-neg"),
+        kpi("Estimated XP", tradeFmt(s.estimatedXp)),
+        kpi("XP / 1k Loss", tradeFmt(s.xpPer1kLoss)),
+      ].join("");
+      const list = d.trades || [];
+      const rows = list.slice(0, 30).map(function (t) {
+        const rp = t.realizedPnl === null || t.realizedPnl === undefined ? null : Number(t.realizedPnl);
+        const cls = rp !== null && rp < 0 ? "num pnl-neg" : (rp !== null && rp > 0 ? "num pnl-pos" : "num");
+        const itemText = t.item + (t.level ? "+" + t.level : "");
+        return "<tr><td class=\"mono\">" + diagTime(t.ts) + "</td><td>" + diagEsc(t.character) + "</td><td class=\"mono\">" + diagEsc(t.kind) + "</td><td>" + diagEsc(itemText) + "</td><td class=\"num\">" + tradeFmt(t.qty) + "</td><td class=\"num\">" + tradeFmt(t.unitPrice) + "</td><td class=\"num\">" + tradeFmt(t.totalPrice) + "</td><td class=\"" + cls + "\">" + (rp === null ? "—" : tradeSigned(rp)) + "</td><td class=\"num\">" + tradeFmt(t.estimatedXp) + "</td><td>" + diagEsc(t.partner || "") + "</td></tr>";
+      }).join("");
+      const table = rows
+        ? '<div class="table-wrap trades-scroll"><table><thead><tr><th>Время (UTC)</th><th>Персонаж</th><th>Тип</th><th>Предмет</th><th class="num">Кол-во</th><th class="num">Цена</th><th class="num">Сумма</th><th class="num">PnL</th><th class="num">Est. XP</th><th>Партнёр</th></tr></thead><tbody>' + rows + "</tbody></table></div>"
+        : '<p class="muted">Сделок за период нет</p>';
+      return kpis + table + '<p class="muted small">XP / 1k Loss = estimated XP на 1000g переплаты над item_value по trade_buy.</p>';
+    }
+    async function loadTrades() {
+      const params = new URLSearchParams({ hours: "24" });
+      if (TRADES_FILTER.character) params.set("character", TRADES_FILTER.character);
+      try {
+        const response = await fetch("/api/trades?" + params.toString(), { credentials: "same-origin" });
+        if (!response.ok) return;
+        const data = await response.json();
+        const el = document.getElementById("trades-card-body");
+        if (el) el.innerHTML = renderTradesBody(data);
+      } catch (err) {
+        // keep previous card content
+      }
+    }
+    loadTrades();
+    setInterval(loadTrades, 30000);
   </script>
 </body>
 </html>`;
@@ -2059,6 +2470,22 @@ app.get("/api/anomalies", authorizeView, (req, res) => {
   });
 });
 
+app.get("/api/trades", authorizeView, (req, res) => {
+  const hoursRaw = firstQueryValue(req.query.hours);
+  const hoursParsed = hoursRaw ? Number.parseInt(hoursRaw, 10) : 24;
+  const hours = Number.isFinite(hoursParsed) ? Math.min(168, Math.max(1, hoursParsed)) : 24;
+  const character = firstQueryValue(req.query.character);
+  const kind = firstQueryValue(req.query.kind);
+  const report = getTradesReport({ hours, character, kind });
+  res.json({
+    ok: true,
+    generatedAt: Date.now(),
+    filters: { hours, character: character ?? null, kind: kind ?? null },
+    summary: report.summary,
+    trades: report.trades,
+  });
+});
+
 app.get("/api/series", authorizeView, (req, res) => {
   const period = parsePeriod(req);
   const metric = firstQueryValue(req.query.metric);
@@ -2149,6 +2576,7 @@ function cleanupOldSamples(): void {
      )`,
   ).run();
   pruneDiagEvents(Date.now(), true);
+  db.prepare("DELETE FROM trades WHERE ts < ?").run(cutoff);
   if (samples.changes > 0) {
     console.log(`[retention] removed ${samples.changes} samples older than ${RETENTION_DAYS}d`);
   }
