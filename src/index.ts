@@ -1799,7 +1799,7 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
 
   <script>
     const STATS_CONFIG = ${JSON.stringify(chartConfig).replaceAll("<", "\\u003c")};
-    const DIAG_FILTER = ${JSON.stringify({ character: period.character ?? null })};
+    const DIAG_FILTER = ${JSON.stringify({ character: period.character ?? null }).replaceAll("<", "\\u003c")};
     function drawChart(canvas, samples) {
       const dpr = window.devicePixelRatio || 1;
       const width = canvas.clientWidth || 600;
