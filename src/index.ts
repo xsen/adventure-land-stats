@@ -687,6 +687,34 @@ function getParty(period: PeriodFilter): PartyResult {
     )
     .all(...deathsWhere.params) as Array<{ character: string; total: number }>;
 
+  const focusWhere = buildWhere(period, {
+    kind: "counter",
+    metric: "focus_mismatch_total_ms",
+  });
+  const focusRows = db
+    .prepare(
+      `SELECT character, SUM(value) AS total
+       FROM samples
+       WHERE ${focusWhere.where}
+       GROUP BY character`,
+    )
+    .all(...focusWhere.params) as Array<{ character: string; total: number }>;
+
+  const uptimeWhere = buildWhere(period, { kind: "gauge", metric: "uptime_s" });
+  const uptimeRows = db
+    .prepare(
+      `SELECT character, COALESCE(session_id, 'legacy') AS sessionId,
+              MAX(value) AS maxUptimeS
+       FROM samples
+       WHERE ${uptimeWhere.where}
+       GROUP BY character, COALESCE(session_id, 'legacy')`,
+    )
+    .all(...uptimeWhere.params) as Array<{
+    character: string;
+    sessionId: string;
+    maxUptimeS: number;
+  }>;
+
   const metaRows = db
     .prepare(
       `SELECT sm.character, sm.role, sm.ctype, sm.spot, sm.comp, sm.updated_at
@@ -723,6 +751,17 @@ function getParty(period: PeriodFilter): PartyResult {
   for (const row of firstGearRows) firstGearByCharacter.set(row.character, row.value);
   const deathsByCharacter = new Map<string, number>();
   for (const row of deathRows) deathsByCharacter.set(row.character, row.total);
+  const focusMismatchByCharacter = new Map<string, number>();
+  for (const row of focusRows) {
+    focusMismatchByCharacter.set(row.character, row.total ?? 0);
+  }
+  const uptimeByCharacter = new Map<string, number>();
+  for (const row of uptimeRows) {
+    uptimeByCharacter.set(
+      row.character,
+      (uptimeByCharacter.get(row.character) ?? 0) + Number(row.maxUptimeS ?? 0),
+    );
+  }
   const metaByCharacter = new Map<
     string,
     { role: string | null; ctype: string | null; spot: string | null; comp: string | null }
@@ -774,8 +813,8 @@ function getParty(period: PeriodFilter): PartyResult {
       gearScoreStart: gearStart,
       gearScoreEnd: gearEnd,
       gearScoreDelta: gearDelta,
-      focusMismatchMs: gauges.get("focus_mismatch_ms") ?? 0,
-      uptimeS: gauges.get("uptime_s") ?? 0,
+      focusMismatchMs: focusMismatchByCharacter.get(span.character) ?? 0,
+      uptimeS: uptimeByCharacter.get(span.character) ?? 0,
       lastTs: span.endTs,
       isMerchant,
       merchantXpPerHour,
