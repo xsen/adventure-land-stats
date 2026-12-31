@@ -571,40 +571,36 @@ interface PartyResult {
 }
 
 function getAvailableTags(period: PeriodFilter): { comps: string[]; spots: string[] } {
-  const filters: string[] = [];
-  const params: unknown[] = [];
-  if (period.scenario) {
-    filters.push("scenario = ?");
-    params.push(period.scenario);
+  const activeWhere = buildWhere({
+    fromTs: period.fromTs,
+    toTs: period.toTs,
+    character: period.character,
+    scenario: period.scenario,
+  });
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT sm.comp AS comp, sm.spot AS spot
+       FROM session_meta sm
+       JOIN (
+         SELECT DISTINCT character, scenario, session_id
+         FROM samples
+         WHERE ${activeWhere.where} AND session_id IS NOT NULL
+       ) active
+         ON active.character = sm.character
+        AND active.scenario = sm.scenario
+        AND active.session_id = sm.session_id`,
+    )
+    .all(...activeWhere.params) as Array<{ comp: string | null; spot: string | null }>;
+  const comps = new Set<string>();
+  const spots = new Set<string>();
+  for (const row of rows) {
+    if (row.comp && row.comp.trim()) comps.add(row.comp);
+    if (row.spot && row.spot.trim()) spots.add(row.spot);
   }
-  if (period.fromTs !== undefined) {
-    filters.push("updated_at >= ?");
-    params.push(period.fromTs);
-  }
-  if (period.toTs !== undefined) {
-    filters.push("updated_at < ?");
-    params.push(period.toTs);
-  }
-  const where = filters.length > 0 ? filters.join(" AND ") : "1 = 1";
-  const comps = (
-    db
-      .prepare(
-        `SELECT DISTINCT comp FROM session_meta
-         WHERE comp IS NOT NULL AND comp <> '' AND ${where}
-         ORDER BY comp`,
-      )
-      .all(...params) as Array<{ comp: string }>
-  ).map((row) => row.comp);
-  const spots = (
-    db
-      .prepare(
-        `SELECT DISTINCT spot FROM session_meta
-         WHERE spot IS NOT NULL AND spot <> '' AND ${where}
-         ORDER BY spot`,
-      )
-      .all(...params) as Array<{ spot: string }>
-  ).map((row) => row.spot);
-  return { comps, spots };
+  return {
+    comps: Array.from(comps).sort((a, b) => a.localeCompare(b)),
+    spots: Array.from(spots).sort((a, b) => a.localeCompare(b)),
+  };
 }
 
 function getParty(period: PeriodFilter): PartyResult {
@@ -1461,6 +1457,15 @@ function cleanupOldSamples(): void {
   const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
   const samples = db.prepare("DELETE FROM samples WHERE ts < ?").run(cutoff);
   db.prepare("DELETE FROM batches WHERE received_at < ?").run(cutoff);
+  db.prepare(
+    `DELETE FROM session_meta
+     WHERE NOT EXISTS (
+       SELECT 1 FROM samples s
+       WHERE s.character = session_meta.character
+         AND s.scenario = session_meta.scenario
+         AND s.session_id = session_meta.session_id
+     )`,
+  ).run();
   if (samples.changes > 0) {
     console.log(`[retention] removed ${samples.changes} samples older than ${RETENTION_DAYS}d`);
   }
