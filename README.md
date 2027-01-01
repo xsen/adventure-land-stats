@@ -50,7 +50,7 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
 ## API
 
 - `POST /api/ingest` — только `Authorization: Bearer <STATS_TOKEN>`.
-- `GET /api/summary`, `GET /api/sessions`, `GET /api/series`, `GET /api/party`, `GET /api/trades`, `GET /api/inventory` — `Authorization: Bearer <STATS_TOKEN>`
+- `GET /api/summary`, `GET /api/sessions`, `GET /api/series`, `GET /api/party`, `GET /api/trades`, `GET /api/inventory`, `GET /api/inventory/latest` — `Authorization: Bearer <STATS_TOKEN>`
   **или** Basic Auth (`DASHBOARD_USER`/`DASHBOARD_PASSWORD`).
 - `POST /api/audit-relay/session` — только `Authorization: Bearer <STATS_TOKEN>`, возвращает `{ ok, id, token, expiresAt }`: временный id и узкий nonce (действует 10 минут, привязан к id).
 - `POST /api/audit-relay` — `Authorization: Bearer <STATS_TOKEN>` или выданный session-nonce; временная передача отчёта (в памяти, TTL 10 минут, повторная загрузка по тому же id перезаписывает запись).

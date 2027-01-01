@@ -644,6 +644,13 @@ const insertInventoryEvent = db.prepare(
      (ts, character, session_id, scope, change, item, qty, source, reason)
    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 );
+const selectLatestInventorySnapshot = db.prepare(
+  `SELECT ts, scenario, session_id, data_json
+   FROM inventory_snapshots
+   WHERE character = ?
+   ORDER BY ts DESC, id DESC
+   LIMIT 1`,
+);
 const selectActiveAnomaliesForCharacter = db.prepare(
   `SELECT id, code FROM anomalies
    WHERE character = ? AND resolved_at IS NULL
@@ -3016,6 +3023,54 @@ app.get("/api/inventory", authorizeView, (req, res) => {
     filters: { hours, character: character ?? null, limit },
     ...report,
   });
+});
+
+app.get("/api/inventory/latest", authorizeView, (req, res) => {
+  const raw = firstQueryValue(req.query.characters) ?? "";
+  const characters = Array.from(
+    new Set(
+      raw
+        .split(",")
+        .map((value) => value.trim())
+        .filter((value) => /^[a-zA-Z0-9_-]{1,40}$/.test(value)),
+    ),
+  ).slice(0, 12);
+  if (characters.length === 0) {
+    res.status(400).json({ ok: false, error: "characters query parameter is required" });
+    return;
+  }
+  const now = Date.now();
+  const snapshotEntries: Array<[string, unknown]> = [];
+  for (const name of characters) {
+    const row = selectLatestInventorySnapshot.get(name) as
+      | {
+          ts: number;
+          scenario: string | null;
+          session_id: string | null;
+          data_json: string;
+        }
+      | undefined;
+    if (!row) continue;
+    let data: unknown = null;
+    try {
+      const parsed = JSON.parse(row.data_json);
+      data = isPlainObject(parsed) ? parsed : null;
+    } catch {
+      data = null;
+    }
+    snapshotEntries.push([
+      name,
+      {
+        ts: row.ts,
+        character: name,
+        scenario: row.scenario,
+        sessionId: row.session_id,
+        ageMs: Math.max(0, now - row.ts),
+        data,
+      },
+    ]);
+  }
+  res.json({ ok: true, generatedAt: now, snapshots: Object.fromEntries(snapshotEntries) });
 });
 
 app.get("/api/series", authorizeView, (req, res) => {
