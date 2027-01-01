@@ -3264,8 +3264,8 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
     res.status(400).json({ ok: false, error: "server is required" });
     return;
   }
-  const hoursRaw = Number.parseInt(firstQueryValue(req.query.hours) ?? "336", 10);
-  const hours = Number.isFinite(hoursRaw) ? Math.min(720, Math.max(1, hoursRaw)) : 336;
+  const hoursRaw = Number.parseInt(firstQueryValue(req.query.hours) ?? "720", 10);
+  const hours = Number.isFinite(hoursRaw) ? Math.min(720, Math.max(1, hoursRaw)) : 720;
   const cutoff = now - hours * 3_600_000;
   const itemsRaw = firstQueryValue(req.query.items);
   const items = itemsRaw
@@ -3281,7 +3281,8 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
        FROM (
          SELECT ts, item, level, stat, side, price, qty, seller, slot, rid,
                 ROW_NUMBER() OVER (
-                  PARTITION BY item, level, stat, side, COALESCE(seller, ''), COALESCE(slot, ''), COALESCE(rid, '')
+                  PARTITION BY item, level, stat, side, COALESCE(seller, ''), COALESCE(slot, ''),
+                               CASE WHEN side = 'sale' THEN CAST(id AS TEXT) ELSE '' END
                   ORDER BY ts DESC, id DESC
                 ) AS rn
          FROM market_observations
@@ -3298,7 +3299,7 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
   const allowed = items ? new Set(items) : null;
   type Agg = {
     item: string; level: number; stat: string;
-    bids: Map<string, { price: number; qty: number; ts: number }>;
+    bids: Map<string, { price: number; qty: number; ts: number; seller: string | null }>;
     asks: Map<string, { price: number; qty: number; ts: number; seller: string | null }>;
     sales: Array<{ price: number; qty: number; ts: number }>;
     lastSeenAt: number;
@@ -3317,7 +3318,7 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
     if (row.side === "bid") {
       const prev = agg.bids.get(listingKey);
       if (!prev || row.ts >= prev.ts) {
-        agg.bids.set(listingKey, { price: row.price, qty: row.qty, ts: row.ts });
+        agg.bids.set(listingKey, { price: row.price, qty: row.qty, ts: row.ts, seller: row.seller });
       }
     } else if (row.side === "ask") {
       const prev = agg.asks.get(listingKey);
@@ -3344,6 +3345,17 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
     const lastAsk = askRows.reduce<{ price: number; ts: number } | null>(
       (best, r) => (!best || r.ts > best.ts ? { price: r.price, ts: r.ts } : best), null);
     const lastSale = agg.sales.length ? agg.sales[agg.sales.length - 1] : null;
+    const askList = askRows
+      .slice()
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, 100)
+      .map((r) => ({ price: r.price, qty: r.qty, ts: r.ts, seller: r.seller }));
+    const bidList = bidRows
+      .slice()
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, 100)
+      .map((r) => ({ price: r.price, qty: r.qty, ts: r.ts, seller: r.seller }));
+    const saleList = agg.sales.slice(-100).map((r) => ({ price: r.price, qty: r.qty, ts: r.ts }));
     quotes[key] = {
       server, item: agg.item, level: agg.level, stat: agg.stat,
       bestBid,
@@ -3360,6 +3372,9 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
       saleCount: agg.sales.length,
       medianSale: quantile(salePrices, 0.5),
       lastSeenAt: agg.lastSeenAt,
+      asks: askList,
+      bids: bidList,
+      sales: saleList,
     };
   }
   res.json({ ok: true, generatedAt: now, filters: { server, hours, items }, quotes });
