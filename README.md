@@ -17,6 +17,7 @@
      при локальном запуске `npm start` можно указать `./data/stats.db`;
    - `PORT` — порт прослушивания (Docker Compose переопределяет на 3000);
    - `STATS_RETENTION_DAYS` — сколько дней хранить семплы (по умолчанию 90, `0` — не чистить).
+   - `STATS_INVENTORY_RETENTION_DAYS` — сколько дней хранить снапшоты/события инвентаря и банка (по умолчанию 3, `0` — не чистить).
 2. Поднимите контейнер:
 
    ```bash
@@ -49,8 +50,11 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
 ## API
 
 - `POST /api/ingest` — только `Authorization: Bearer <STATS_TOKEN>`.
-- `GET /api/summary`, `GET /api/sessions`, `GET /api/series`, `GET /api/party` — `Authorization: Bearer <STATS_TOKEN>`
+- `GET /api/summary`, `GET /api/sessions`, `GET /api/series`, `GET /api/party`, `GET /api/trades`, `GET /api/inventory` — `Authorization: Bearer <STATS_TOKEN>`
   **или** Basic Auth (`DASHBOARD_USER`/`DASHBOARD_PASSWORD`).
+- `POST /api/audit-relay/session` — только `Authorization: Bearer <STATS_TOKEN>`, возвращает `{ ok, id, token, expiresAt }`: временный id и узкий nonce (действует 10 минут, привязан к id).
+- `POST /api/audit-relay` — `Authorization: Bearer <STATS_TOKEN>` или выданный session-nonce; временная передача отчёта (в памяти, TTL 10 минут, повторная загрузка по тому же id перезаписывает запись).
+- `GET /api/audit-relay/:id` — `Authorization: Bearer <STATS_TOKEN>` **или** Basic Auth.
 - `GET /health` — без авторизации.
 
 ### `GET /health`
@@ -83,7 +87,7 @@ SQLite-файл лежит в `./data/stats.db` (volume `./data:/data`).
   `[a-zA-Z0-9_.:-]{1,32}`, строковые значения после trim до 80 символов;
 - `sessionId` — идентификатор запуска (клиент генерирует его при старте сценария);
 - `batchId` используется для идемпотентности: повторный батч с тем же id игнорируется;
-- лимит тела: 64 KB, до 200 метрик каждого типа, имя метрики `[a-zA-Z0-9_.:-]{1,80}`.
+- лимит тела: 128 KB, до 200 метрик каждого типа, имя метрики `[a-zA-Z0-9_.:-]{1,80}`.
 
 Ответ: `{ "ok": true, "ts": ..., "duplicate": false, "inserted": 14 }`.
 

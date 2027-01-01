@@ -21,6 +21,55 @@ const ALLOWED_ORIGINS = (
   .map((value) => value.trim())
   .filter(Boolean);
 const RETENTION_DAYS = Number.parseInt(process.env.STATS_RETENTION_DAYS ?? "90", 10);
+const INVENTORY_RETENTION_DAYS_RAW = Number.parseInt(
+  process.env.STATS_INVENTORY_RETENTION_DAYS ?? "3",
+  10,
+);
+const INVENTORY_RETENTION_DAYS =
+  Number.isFinite(INVENTORY_RETENTION_DAYS_RAW) && INVENTORY_RETENTION_DAYS_RAW >= 0
+    ? INVENTORY_RETENTION_DAYS_RAW
+    : 3;
+const MAX_INVENTORY_HOURS = 720;
+const INVENTORY_RETENTION_HOURS =
+  Number.isFinite(INVENTORY_RETENTION_DAYS) && INVENTORY_RETENTION_DAYS > 0
+    ? Math.min(MAX_INVENTORY_HOURS, Math.max(1, INVENTORY_RETENTION_DAYS * 24))
+    : 168;
+const INVENTORY_RETENTION_LABEL =
+  Number.isFinite(INVENTORY_RETENTION_DAYS) && INVENTORY_RETENTION_DAYS > 0
+    ? `${INVENTORY_RETENTION_DAYS} дн.`
+    : "без очистки";
+const AUDIT_RELAY_TTL_MS = 10 * 60 * 1000;
+const AUDIT_RELAY_MAX_ENTRIES = 20;
+const AUDIT_RELAY_MAX_BYTES = 60000;
+const AUDIT_RELAY_MAX_NONCES = 100;
+const auditRelay = new Map<string, { ts: number; data: unknown }>();
+const auditRelayNonces = new Map<string, { ts: number; token: string }>();
+function utf8ByteLength(value: string): number {
+  return Buffer.byteLength(value, "utf8");
+}
+function pruneAuditRelayNonces(now = Date.now()): void {
+  for (const [id, entry] of auditRelayNonces) {
+    if (now - entry.ts > AUDIT_RELAY_TTL_MS) auditRelayNonces.delete(id);
+  }
+  while (auditRelayNonces.size > AUDIT_RELAY_MAX_NONCES) {
+    const oldest = Array.from(auditRelayNonces.entries()).sort(
+      (a, b) => a[1].ts - b[1].ts,
+    )[0];
+    if (!oldest) break;
+    auditRelayNonces.delete(oldest[0]);
+  }
+}
+
+function pruneAuditRelay(now = Date.now()): void {
+  for (const [id, entry] of auditRelay) {
+    if (now - entry.ts > AUDIT_RELAY_TTL_MS) auditRelay.delete(id);
+  }
+  while (auditRelay.size > AUDIT_RELAY_MAX_ENTRIES) {
+    const oldest = Array.from(auditRelay.entries()).sort((a, b) => a[1].ts - b[1].ts)[0];
+    if (!oldest) break;
+    auditRelay.delete(oldest[0]);
+  }
+}
 
 if (!STATS_TOKEN) {
   console.error("STATS_TOKEN is required (see .env.example)");
@@ -131,6 +180,36 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_ts ON trades (ts);
   CREATE INDEX IF NOT EXISTS idx_trades_character_ts
     ON trades (character, ts);
+
+  CREATE TABLE IF NOT EXISTS inventory_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    character TEXT NOT NULL,
+    scenario TEXT,
+    session_id TEXT,
+    data_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_inventory_snapshots_ts
+    ON inventory_snapshots (ts);
+  CREATE INDEX IF NOT EXISTS idx_inventory_snapshots_character_ts
+    ON inventory_snapshots (character, ts);
+
+  CREATE TABLE IF NOT EXISTS inventory_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    character TEXT NOT NULL,
+    session_id TEXT,
+    scope TEXT NOT NULL,
+    change TEXT NOT NULL,
+    item TEXT NOT NULL,
+    qty REAL NOT NULL,
+    source TEXT,
+    reason TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_inventory_events_ts
+    ON inventory_events (ts);
+  CREATE INDEX IF NOT EXISTS idx_inventory_events_character_ts
+    ON inventory_events (character, ts);
 `);
 
 const sampleColumns = db.prepare("PRAGMA table_info(samples)").all() as Array<{ name: string }>;
@@ -171,6 +250,16 @@ interface IngestTrade {
   partner: string | null;
 }
 
+interface IngestInventoryEvent {
+  ts: number;
+  scope: string;
+  change: string;
+  item: string;
+  qty: number;
+  source: string | null;
+  reason: string | null;
+}
+
 interface IngestBatch {
   batchId: string;
   sessionId: string | null;
@@ -184,6 +273,8 @@ interface IngestBatch {
   anomalies: IngestAnomaly[] | null;
   events: IngestDiagEvent[];
   trades: IngestTrade[];
+  inventorySnapshot: string | null;
+  inventoryEvents: IngestInventoryEvent[];
 }
 
 interface PeriodFilter {
@@ -399,6 +490,49 @@ function parseTrades(value: unknown, now: number): IngestTrade[] | string {
   return result;
 }
 
+function parseInventorySnapshot(value: unknown): { json: string | null } | string {
+  if (value === undefined || value === null) return { json: null };
+  if (!isPlainObject(value)) return "inventorySnapshot must be an object";
+  let json: string;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return "inventorySnapshot is not serializable";
+  }
+  if (utf8ByteLength(json) > 50000) {
+    return "inventorySnapshot is too large (max 50000 bytes)";
+  }
+  return { json };
+}
+
+function parseInventoryEvents(value: unknown, now: number): IngestInventoryEvent[] | string {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return "inventoryEvents must be an array";
+  const result: IngestInventoryEvent[] = [];
+  for (const raw of value.slice(0, 50)) {
+    if (!isPlainObject(raw)) continue;
+    const scope = typeof raw.scope === "string" ? raw.scope.trim().slice(0, 40) : "";
+    const change = typeof raw.change === "string" ? raw.change.trim().slice(0, 40) : "";
+    const item = typeof raw.item === "string" ? raw.item.trim().slice(0, 120) : "";
+    if (!scope || !change || !item) continue;
+    const rawAt =
+      typeof raw.at === "number" && Number.isFinite(raw.at) ? Math.trunc(raw.at) : now;
+    const at = Math.max(0, Math.min(now + 60_000, rawAt));
+    if (typeof raw.qty !== "number" || !Number.isFinite(raw.qty)) continue;
+    const qty = Math.max(-1e9, Math.min(1e9, raw.qty));
+    const source =
+      typeof raw.source === "string" && raw.source.trim()
+        ? raw.source.trim().slice(0, 20)
+        : null;
+    const reason =
+      typeof raw.reason === "string" && raw.reason.trim()
+        ? raw.reason.trim().slice(0, 180)
+        : null;
+    result.push({ ts: at, scope, change, item, qty, source, reason });
+  }
+  return result;
+}
+
 function parseBatch(body: unknown, now = Date.now()): IngestBatch | string {
   if (!isPlainObject(body)) return "body must be a JSON object";
 
@@ -437,19 +571,41 @@ function parseBatch(body: unknown, now = Date.now()): IngestBatch | string {
   const trades = parseTrades(body.trades, now);
   if (typeof trades === "string") return trades;
 
+  const invSnapshotParsed = parseInventorySnapshot(body.inventorySnapshot);
+  if (typeof invSnapshotParsed === "string") return invSnapshotParsed;
+  const inventoryEvents = parseInventoryEvents(body.inventoryEvents, now);
+  if (typeof inventoryEvents === "string") return inventoryEvents;
+
   const hasDiagnostics =
     (anomalies !== null && anomalies.length > 0) ||
     events.length > 0 ||
     trades.length > 0;
+  const hasInventory =
+    invSnapshotParsed.json !== null || inventoryEvents.length > 0;
   if (
     Object.keys(counters).length === 0 &&
     Object.keys(gauges).length === 0 &&
-    !hasDiagnostics
+    !hasDiagnostics &&
+    !hasInventory
   ) {
     return "batch contains no metrics";
   }
 
-  return { batchId, sessionId, character, scenario, sentAt, counters, gauges, tags, anomalies, events, trades };
+  return {
+    batchId,
+    sessionId,
+    character,
+    scenario,
+    sentAt,
+    counters,
+    gauges,
+    tags,
+    anomalies,
+    events,
+    trades,
+    inventorySnapshot: invSnapshotParsed.json,
+    inventoryEvents,
+  };
 }
 
 const insertBatch = db.prepare(
@@ -478,6 +634,15 @@ const insertTrade = db.prepare(
      (ts, character, session_id, kind, item, level, qty, unit_price, total_price,
       item_value, cost_basis, realized_pnl, estimated_xp, partner)
    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+);
+const insertInventorySnapshot = db.prepare(
+  `INSERT INTO inventory_snapshots (ts, character, scenario, session_id, data_json)
+   VALUES (?, ?, ?, ?, ?)`,
+);
+const insertInventoryEvent = db.prepare(
+  `INSERT INTO inventory_events
+     (ts, character, session_id, scope, change, item, qty, source, reason)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 );
 const selectActiveAnomaliesForCharacter = db.prepare(
   `SELECT id, code FROM anomalies
@@ -644,6 +809,31 @@ const ingestTx = db.transaction((batch: IngestBatch, receivedAt: number) => {
       trade.estimatedXp,
       trade.partner,
     );
+    inserted++;
+  }
+  if (batch.inventorySnapshot) {
+    insertInventorySnapshot.run(
+      receivedAt,
+      batch.character,
+      batch.scenario,
+      batch.sessionId,
+      batch.inventorySnapshot,
+    );
+    inserted++;
+  }
+  for (const event of batch.inventoryEvents) {
+    insertInventoryEvent.run(
+      event.ts,
+      batch.character,
+      batch.sessionId,
+      event.scope,
+      event.change,
+      event.item,
+      event.qty,
+      event.source,
+      event.reason,
+    );
+    inserted++;
   }
   return { duplicate: false, inserted };
 });
@@ -681,15 +871,36 @@ function authorizeIngest(req: Request, res: Response, next: NextFunction): void 
   next();
 }
 
-function authorizeView(req: Request, res: Response, next: NextFunction): void {
-  if (!DASHBOARD_USER || !DASHBOARD_PASSWORD) {
-    res.status(503).json({ ok: false, error: "dashboard is disabled (DASHBOARD_USER/DASHBOARD_PASSWORD not set)" });
+function authorizeRelayUpload(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearer(req);
+  if (token && tokensEqual(token, STATS_TOKEN)) {
+    next();
     return;
   }
+  const id =
+    isPlainObject(req.body) && typeof req.body.id === "string"
+      ? req.body.id.trim()
+      : "";
+  if (token && id) {
+    pruneAuditRelayNonces();
+    const session = auditRelayNonces.get(id);
+    if (session && tokensEqual(token, session.token)) {
+      next();
+      return;
+    }
+  }
+  res.status(401).json({ ok: false, error: "unauthorized" });
+}
 
+function authorizeView(req: Request, res: Response, next: NextFunction): void {
   const bearer = extractBearer(req);
   if (bearer && tokensEqual(bearer, STATS_TOKEN)) {
     next();
+    return;
+  }
+
+  if (!DASHBOARD_USER || !DASHBOARD_PASSWORD) {
+    res.status(503).json({ ok: false, error: "dashboard is disabled (DASHBOARD_USER/DASHBOARD_PASSWORD not set)" });
     return;
   }
 
@@ -1696,6 +1907,126 @@ function getTradesReport(options: {
   };
 }
 
+interface InventoryEventView {
+  id: number;
+  ts: number;
+  character: string;
+  sessionId: string | null;
+  scope: string;
+  change: string;
+  item: string;
+  qty: number;
+  source: string | null;
+  reason: string | null;
+}
+
+interface InventoryReport {
+  hours: number;
+  snapshot: {
+    ts: number;
+    character: string;
+    scenario: string | null;
+    sessionId: string | null;
+    data: Record<string, unknown> | null;
+  } | null;
+  events: InventoryEventView[];
+  snapshotCount: number;
+}
+
+function getInventoryReport(options: {
+  hours: number;
+  character?: string;
+  limit?: number;
+  now?: number;
+}): InventoryReport {
+  const now = options.now ?? Date.now();
+  const hours = Math.min(MAX_INVENTORY_HOURS, Math.max(1, Math.floor(options.hours)));
+  const cutoff = now - hours * 60 * 60 * 1000;
+  const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? 200)));
+  const filters: string[] = ["ts >= ?"];
+  const params: unknown[] = [cutoff];
+  if (options.character) {
+    filters.push("character = ?");
+    params.push(options.character);
+  }
+  const where = filters.join(" AND ");
+  const snapRow = db
+    .prepare(
+      `SELECT id, ts, character, scenario, session_id, data_json
+       FROM inventory_snapshots
+       WHERE ${where}
+       ORDER BY ts DESC, id DESC
+       LIMIT 1`,
+    )
+    .get(...params) as
+    | {
+        id: number;
+        ts: number;
+        character: string;
+        scenario: string | null;
+        session_id: string | null;
+        data_json: string;
+      }
+    | undefined;
+  let snapshotData: Record<string, unknown> | null = null;
+  if (snapRow) {
+    try {
+      const parsed = JSON.parse(snapRow.data_json);
+      snapshotData = isPlainObject(parsed) ? parsed : null;
+    } catch {
+      snapshotData = null;
+    }
+  }
+  const countRow = db
+    .prepare(`SELECT COUNT(*) AS count FROM inventory_snapshots WHERE ${where}`)
+    .get(...params) as { count: number };
+  const eventRows = db
+    .prepare(
+      `SELECT id, ts, character, session_id, scope, change, item, qty, source, reason
+       FROM inventory_events
+       WHERE ${where}
+       ORDER BY ts DESC, id DESC
+       LIMIT ?`,
+    )
+    .all(...params, limit) as Array<{
+    id: number;
+    ts: number;
+    character: string;
+    session_id: string | null;
+    scope: string;
+    change: string;
+    item: string;
+    qty: number;
+    source: string | null;
+    reason: string | null;
+  }>;
+  return {
+    hours,
+    snapshot: snapRow
+      ? {
+          ts: snapRow.ts,
+          character: snapRow.character,
+          scenario: snapRow.scenario,
+          sessionId: snapRow.session_id,
+          data: snapshotData,
+        }
+      : null,
+    events: eventRows.map((row) => ({
+      id: row.id,
+      ts: row.ts,
+      character: row.character,
+      sessionId: row.session_id,
+      scope: row.scope,
+      change: row.change,
+      item: row.item,
+      qty: row.qty,
+      source: row.source,
+      reason: row.reason,
+    })),
+    snapshotCount: Number(countRow?.count ?? 0),
+  };
+}
+
 function renderTradesCard(report: TradesReport): string {
   return `<section class="card trades-card" id="trades-card">
     <h2>Торговля и PnL <span class="muted small">за ${report.hours}ч</span></h2>
@@ -2147,6 +2478,11 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
   ${renderPartyCard(party)}
   ${renderDiagnosticsCard(diagnostics)}
   ${renderTradesCard(tradesReport)}
+  <section class="card inventory-card" id="inventory-card">
+    <h2>Инвентарь и банк <span class="muted small">хранение ${escapeHtml(INVENTORY_RETENTION_LABEL)}</span></h2>
+    <div id="inventory-card-body"><p class="muted">Загрузка…</p></div>
+    <p class="muted small">Снапшоты раз в ~5 мин и события изменений инвентаря/банка/стенда.</p>
+  </section>
   ${renderPivotTable("Счётчики за период (сумма)", counterRows)}
   ${renderPivotTable("Гейджи (последние значения)", gaugeRows)}
   <section class="card">
@@ -2159,6 +2495,10 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     const STATS_CONFIG = ${JSON.stringify(chartConfig).replaceAll("<", "\\u003c")};
     const DIAG_FILTER = ${JSON.stringify({ character: period.character ?? null }).replaceAll("<", "\\u003c")};
     const TRADES_FILTER = ${JSON.stringify({ character: period.character ?? null }).replaceAll("<", "\\u003c")};
+    const INVENTORY_FILTER = ${JSON.stringify({
+      character: period.character ?? null,
+      hours: INVENTORY_RETENTION_HOURS,
+    }).replaceAll("<", "\\u003c")};
     function drawChart(canvas, samples) {
       const dpr = window.devicePixelRatio || 1;
       const width = canvas.clientWidth || 600;
@@ -2358,6 +2698,122 @@ function renderDashboardPage(period: PeriodFilter, fromDate: string, toDate: str
     }
     loadTrades();
     setInterval(loadTrades, 30000);
+    function invTable(headers, rows) {
+      if (!rows || rows.length === 0) return '<p class="muted">Нет данных</p>';
+      return '<div class="table-wrap trades-scroll"><table><thead><tr>' +
+        headers.map(function (h) { return '<th>' + diagEsc(h) + '</th>'; }).join("") +
+        '</tr></thead><tbody>' + rows.join("") + '</tbody></table></div>';
+    }
+    function invObj(v) {
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    }
+    function invArr(v) {
+      return Array.isArray(v) ? v.filter(function (x) { return x && typeof x === "object"; }) : [];
+    }
+    function invLabels(v) {
+      return Array.isArray(v) ? v.map(String).join(", ") : "";
+    }
+    function invName(it) {
+      return String(it.name || "") + (it.level ? "+" + it.level : "") + (it.stat ? ":" + it.stat : "");
+    }
+    function invNum(v) {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    }
+    function renderInventoryBody(d) {
+      const s = invObj(d).snapshot || null;
+      const events = invArr(invObj(d).events);
+      const eventRows = events.slice(0, 60).map(function (e) {
+        const sign = Number(e.qty) >= 0 ? "+" : "";
+        return '<tr><td class="mono">' + diagEsc(diagTime(e.ts)) + '</td><td>' + diagEsc(e.character) + '</td><td>' +
+          diagEsc(e.source || "") + '</td><td class="mono">' + diagEsc(String(e.scope || "") + " " + String(e.change || "")) + '</td><td>' +
+          diagEsc(e.item) + '</td><td class="num">' + diagEsc(sign + tradeFmt(invNum(e.qty))) + '</td><td>' +
+          diagEsc(e.reason || "") + '</td></tr>';
+      });
+      const eventsHtml = '<h3>Последние изменения</h3>' + invTable(
+        ["Время (UTC)", "Персонаж", "Источник", "Действие", "Предмет", "Δ", "Причина"],
+        eventRows
+      );
+      if (!s) {
+        return '<p class="muted">Снапшотов инвентаря за период нет</p>' + eventsHtml;
+      }
+      const data = invObj(s.data);
+      const bag = invObj(data.bag);
+      const bank = invObj(data.bank);
+      const trade = invObj(data.trade);
+      const bagItems = invArr(bag.items);
+      const bankItems = invArr(bank.items);
+      const tradeItems = invArr(trade.listings);
+      const outbox = invArr(data.outbox);
+      const issues = invArr(data.issues);
+      const kpi = function (label, value) {
+        return '<div class="kpi"><div class="label">' + diagEsc(label) + '</div><div class="value">' + diagEsc(value) + '</div></div>';
+      };
+      const kpis = [
+        kpi("Снапшот", diagTime(s.ts)),
+        kpi("Персонаж", String(data.character || s.character || "") + (data.level ? " L" + data.level : "")),
+        kpi("Карта", String(data.map || "") + (data.x !== undefined ? " (" + invNum(data.x) + "," + invNum(data.y) + ")" : "")),
+        kpi("Золото", tradeFmt(invNum(data.gold))),
+        kpi("Сумка", invNum(bag.used) + "/" + invNum(bag.total) + " (free " + invNum(bag.free) + ")"),
+        kpi("Банк", invNum(bank.knownItems) + (bank.live ? "" : " (snapshot)")),
+        kpi("Стенд", tradeItems.length + (trade.open ? " on" : "")),
+        kpi("Outbox", String(outbox.length)),
+        kpi("Issues", String(issues.length)),
+      ].join("");
+      const issueRows = issues.map(function (it) {
+        return '<div class="diag-row"><span class="sev sev-' + (it.severity === "warn" ? "warn" : "info") + '">' +
+          diagEsc(it.severity || "info") + '</span><span class="mono">' + diagEsc(it.code || "") +
+          '</span><span class="diag-msg">' + diagEsc(it.detail || "") + '</span></div>';
+      }).join("");
+      const issuesHtml = issues.length
+        ? '<h3>Issues (' + issues.length + ')</h3><div class="diag-list">' + issueRows + '</div>'
+        : '<p class="muted">Issues: нет</p>';
+      const bagRows = bagItems.map(function (it) {
+        return '<tr><td>' + diagEsc(invName(it)) + '</td><td class="num">' + tradeFmt(invNum(it.qty)) + '</td><td class="num">' +
+          tradeFmt(invNum(it.value)) + '</td><td>' + diagEsc(invLabels(it.labels)) + '</td></tr>';
+      });
+      const bankRows = bankItems.map(function (it) {
+        return '<tr><td class="mono">' + diagEsc(it.pack || "") + '</td><td>' + diagEsc(invName(it)) +
+          '</td><td class="num">' + tradeFmt(invNum(it.qty)) + '</td><td class="num">' + tradeFmt(invNum(it.value)) +
+          '</td><td>' + diagEsc(invLabels(it.labels)) + '</td></tr>';
+      });
+      const tradeRows = tradeItems.map(function (it) {
+        return '<tr><td class="mono">' + diagEsc(it.slot || "") + '</td><td>' + diagEsc(it.item || it.name || "") +
+          '</td><td class="num">' + tradeFmt(invNum(it.qty)) + '</td><td class="num">' + tradeFmt(invNum(it.price)) +
+          '</td><td>' + diagEsc(invLabels(it.labels)) + '</td></tr>';
+      });
+      const outboxText = outbox.length
+        ? '<p class="muted small">Outbox: ' + outbox.map(function (o) {
+            return diagEsc("#" + (o.id ?? "") + " -> " + (o.to ?? "") + " " + (o.item ?? "") + " (" + (o.slotKey ?? "") + ") age=" + (o.ageSec ?? "") + "s" + (o.improves === false ? " [NOT IMPROVING]" : ""));
+          }).join(" · ") + '</p>'
+        : "";
+      const capturedAt = typeof bank.capturedAt === "string" ? bank.capturedAt : "";
+      const capturedMs = Date.parse(capturedAt);
+      return kpis + issuesHtml + outboxText +
+        '<h3>Сумка</h3>' + invTable(["Предмет", "Кол-во", "Value", "Метки"], bagRows) +
+        '<h3>Банк' + (Number.isFinite(capturedMs) ? ' <span class="muted small">@' + diagEsc(diagTime(capturedMs)) + '</span>' : '') + '</h3>' +
+        invTable(["Пак", "Предмет", "Кол-во", "Value", "Метки"], bankRows) +
+        '<h3>Стенд</h3>' + invTable(["Слот", "Предмет", "Кол-во", "Цена", "Метки"], tradeRows) +
+        eventsHtml;
+    }
+    async function loadInventory() {
+      const params = new URLSearchParams({ hours: String(INVENTORY_FILTER.hours), limit: "200" });
+      if (INVENTORY_FILTER.character) params.set("character", INVENTORY_FILTER.character);
+      const el = document.getElementById("inventory-card-body");
+      try {
+        const response = await fetch("/api/inventory?" + params.toString(), { credentials: "same-origin" });
+        if (!response.ok) {
+          if (el) el.innerHTML = '<p class="muted">Не удалось загрузить инвентарь (HTTP ' + response.status + ')</p>';
+          return;
+        }
+        const data = await response.json();
+        if (el) el.innerHTML = renderInventoryBody(data);
+      } catch (err) {
+        if (el) el.innerHTML = '<p class="muted">Не удалось загрузить инвентарь</p>';
+      }
+    }
+    loadInventory();
+    setInterval(loadInventory, 30000);
   </script>
 </body>
 </html>`;
@@ -2386,7 +2842,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "64kb" }));
+app.use(express.json({ limit: "128kb" }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, uptime_s: Math.round(process.uptime()) });
@@ -2403,6 +2859,60 @@ app.post("/api/ingest", authorizeIngest, (req, res) => {
   const result = ingestTx(parsed, receivedAt);
   pruneDiagEvents(receivedAt);
   res.json({ ok: true, ts: receivedAt, ...result });
+});
+
+app.post("/api/audit-relay/session", authorizeIngest, (_req, res) => {
+  const now = Date.now();
+  pruneAuditRelayNonces(now);
+  const id = `audit_${crypto.randomBytes(8).toString("hex")}`;
+  const token = crypto.randomBytes(24).toString("hex");
+  auditRelayNonces.set(id, { ts: now, token });
+  pruneAuditRelayNonces(now);
+  res.json({ ok: true, id, token, expiresAt: now + AUDIT_RELAY_TTL_MS });
+});
+
+app.post("/api/audit-relay", authorizeRelayUpload, (req, res) => {
+  if (!isPlainObject(req.body)) {
+    res.status(400).json({ ok: false, error: "body must be a JSON object" });
+    return;
+  }
+  const id = typeof req.body.id === "string" ? req.body.id.trim() : "";
+  if (!/^[a-zA-Z0-9_-]{6,100}$/.test(id)) {
+    res.status(400).json({ ok: false, error: "invalid relay id" });
+    return;
+  }
+  if (req.body.data === undefined) {
+    res.status(400).json({ ok: false, error: "data is required" });
+    return;
+  }
+  let size = 0;
+  try {
+    size = utf8ByteLength(JSON.stringify(req.body.data));
+  } catch {
+    res.status(400).json({ ok: false, error: "data is not serializable" });
+    return;
+  }
+  if (size > AUDIT_RELAY_MAX_BYTES) {
+    res.status(413).json({ ok: false, error: "audit report too large" });
+    return;
+  }
+  const now = Date.now();
+  pruneAuditRelay(now);
+  auditRelay.set(id, { ts: now, data: req.body.data });
+  pruneAuditRelay(now);
+  res.json({ ok: true, ts: now, bytes: size });
+});
+
+app.get("/api/audit-relay/:id", authorizeView, (req, res) => {
+  const id = String(req.params.id ?? "").trim();
+  const now = Date.now();
+  pruneAuditRelay(now);
+  const entry = auditRelay.get(id);
+  if (!entry) {
+    res.status(404).json({ ok: false, error: "not found" });
+    return;
+  }
+  res.json({ ok: true, ts: entry.ts, data: entry.data });
 });
 
 function filtersResponse(period: PeriodFilter): Record<string, string | number | null> {
@@ -2486,6 +2996,28 @@ app.get("/api/trades", authorizeView, (req, res) => {
   });
 });
 
+app.get("/api/inventory", authorizeView, (req, res) => {
+  const defaultHours = INVENTORY_RETENTION_HOURS;
+  const hoursRaw = firstQueryValue(req.query.hours);
+  const hoursParsed = hoursRaw ? Number.parseInt(hoursRaw, 10) : defaultHours;
+  const hours = Number.isFinite(hoursParsed)
+    ? Math.min(MAX_INVENTORY_HOURS, Math.max(1, hoursParsed))
+    : defaultHours;
+  const character = firstQueryValue(req.query.character);
+  const limitRaw = firstQueryValue(req.query.limit);
+  const limitParsed = limitRaw ? Number.parseInt(limitRaw, 10) : 200;
+  const limit = Number.isFinite(limitParsed)
+    ? Math.min(500, Math.max(1, limitParsed))
+    : 200;
+  const report = getInventoryReport({ hours, character, limit });
+  res.json({
+    ok: true,
+    generatedAt: Date.now(),
+    filters: { hours, character: character ?? null, limit },
+    ...report,
+  });
+});
+
 app.get("/api/series", authorizeView, (req, res) => {
   const period = parsePeriod(req);
   const metric = firstQueryValue(req.query.metric);
@@ -2561,7 +3093,30 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ ok: false, error: "internal error" });
 });
 
+function cleanupInventoryData(): void {
+  if (
+    !Number.isFinite(INVENTORY_RETENTION_DAYS) ||
+    INVENTORY_RETENTION_DAYS <= 0
+  ) {
+    return;
+  }
+  const cutoff =
+    Date.now() - INVENTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const snapshots = db
+    .prepare("DELETE FROM inventory_snapshots WHERE ts < ?")
+    .run(cutoff);
+  const events = db
+    .prepare("DELETE FROM inventory_events WHERE ts < ?")
+    .run(cutoff);
+  if (snapshots.changes > 0 || events.changes > 0) {
+    console.log(
+      `[retention] removed ${snapshots.changes} inventory snapshots and ${events.changes} events older than ${INVENTORY_RETENTION_DAYS}d`,
+    );
+  }
+}
+
 function cleanupOldSamples(): void {
+  cleanupInventoryData();
   if (!Number.isFinite(RETENTION_DAYS) || RETENTION_DAYS <= 0) return;
   const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
   const samples = db.prepare("DELETE FROM samples WHERE ts < ?").run(cutoff);
