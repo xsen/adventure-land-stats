@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { computeCredibleSide, splitPriceClusters } from "./market_credible.js";
 
 const envFile = path.resolve(process.cwd(), ".env");
 if (fs.existsSync(envFile)) {
@@ -242,6 +243,8 @@ db.exec(`
     ON market_observations (server, item, level, stat, ts);
   CREATE INDEX IF NOT EXISTS idx_market_observations_ts
     ON market_observations (ts);
+  CREATE INDEX IF NOT EXISTS idx_market_observations_global_ask
+    ON market_observations (side, ts, item, level, stat);
 
   CREATE TABLE IF NOT EXISTS pricing_rules (
     item TEXT NOT NULL,
@@ -3257,6 +3260,80 @@ function quantile(sorted: number[], q: number): number | null {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
+let globalAskClusterCache: {
+  at: number;
+  windowHours: number;
+  map: Map<string, number>;
+} | null = null;
+
+function getGlobalLowerAskClusters(now: number, hours: number): Map<string, number> {
+  const windowHours = Math.max(1, Math.min(24, hours));
+  if (
+    globalAskClusterCache &&
+    globalAskClusterCache.windowHours === windowHours &&
+    now - globalAskClusterCache.at < 60_000
+  ) {
+    return globalAskClusterCache.map;
+  }
+  const cutoff = now - windowHours * 3_600_000;
+  const rows = db
+    .prepare(
+      `SELECT item, level, stat, price, seller, ts
+       FROM (
+         SELECT item, level, stat, price, seller, ts, server,
+                ROW_NUMBER() OVER (
+                  PARTITION BY server, item, level, stat, COALESCE(seller, ''), COALESCE(slot, '')
+                  ORDER BY ts DESC, id DESC
+                ) AS rn
+         FROM market_observations
+         WHERE side = 'ask' AND ts >= ?
+       )
+       WHERE rn = 1
+       LIMIT 200000`,
+    )
+    .all(cutoff) as Array<{
+      item: string;
+      level: number;
+      stat: string;
+      price: number;
+      seller: string | null;
+      ts: number;
+    }>;
+  const byKey = new Map<
+    string,
+    Array<{ price: number; seller: string | null; ts: number }>
+  >();
+  for (const row of rows) {
+    const key = `${row.item}|${row.level}|${row.stat}`;
+    let list = byKey.get(key);
+    if (!list) {
+      list = [];
+      byKey.set(key, list);
+    }
+    list.push({ price: row.price, seller: row.seller, ts: row.ts });
+  }
+  const map = new Map<string, number>();
+  for (const [key, asks] of byKey) {
+    const clusters = splitPriceClusters(asks);
+    let chosen: number | null = null;
+    for (const cluster of clusters) {
+      const sellers = new Set(
+        cluster
+          .map((r) => (typeof r.seller === "string" ? r.seller.trim() : ""))
+          .filter(Boolean),
+      ).size;
+      if (sellers >= 2) {
+        const sorted = cluster.map((r) => r.price).sort((a, b) => a - b);
+        chosen = sorted[Math.floor(sorted.length / 2)];
+        break;
+      }
+    }
+    if (chosen !== null) map.set(key, chosen);
+  }
+  globalAskClusterCache = { at: now, windowHours, map };
+  return map;
+}
+
 app.get("/api/market/quotes", authorizeView, (req, res) => {
   const now = Date.now();
   const server = firstQueryValue(req.query.server) ?? "";
@@ -3329,6 +3406,7 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
       agg.sales.push({ price: row.price, qty: row.qty, ts: row.ts });
     }
   }
+  const globalLowerAsks = getGlobalLowerAskClusters(now, hours);
   const quotes: Record<string, any> = {};
   for (const [key, agg] of map) {
     agg.sales.sort((a, b) => a.ts - b.ts);
@@ -3356,6 +3434,29 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
       .slice(0, 100)
       .map((r) => ({ price: r.price, qty: r.qty, ts: r.ts, seller: r.seller }));
     const saleList = agg.sales.slice(-100).map((r) => ({ price: r.price, qty: r.qty, ts: r.ts }));
+    const globalLowerAsk = globalLowerAsks.get(key) ?? null;
+    const saleMatchPrices = agg.sales.length
+      ? agg.sales.slice(-5).map((s) => s.price)
+      : [];
+    const credibleAsk = computeCredibleSide(askRows, {
+      now,
+      pickLowest: true,
+      matchPrices: [
+        ...(globalLowerAsk ? [globalLowerAsk] : []),
+        ...saleMatchPrices,
+      ],
+      minSellersForDirect: 2,
+    });
+    const credibleBid = computeCredibleSide(bidRows, {
+      now,
+      pickLowest: false,
+      matchPrices: [
+        ...(credibleAsk ? [credibleAsk.price] : []),
+        ...(globalLowerAsk ? [globalLowerAsk] : []),
+        ...saleMatchPrices,
+      ],
+      minSellersForDirect: 2,
+    });
     quotes[key] = {
       server, item: agg.item, level: agg.level, stat: agg.stat,
       bestBid,
@@ -3372,6 +3473,9 @@ app.get("/api/market/quotes", authorizeView, (req, res) => {
       saleCount: agg.sales.length,
       medianSale: quantile(salePrices, 0.5),
       lastSeenAt: agg.lastSeenAt,
+      globalLowerAsk,
+      credibleAsk,
+      credibleBid,
       asks: askList,
       bids: bidList,
       sales: saleList,
