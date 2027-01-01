@@ -12,6 +12,7 @@ if (fs.existsSync(envFile)) {
 const PORT = Number.parseInt(process.env.PORT ?? "3000", 10);
 const DB_PATH = process.env.DB_PATH?.trim() || path.resolve("data/stats.db");
 const STATS_TOKEN = process.env.STATS_TOKEN?.trim() ?? "";
+const PRICING_TOKEN = process.env.PRICING_TOKEN?.trim() ?? "";
 const DASHBOARD_USER = process.env.DASHBOARD_USER?.trim() ?? "";
 const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD?.trim() ?? "";
 const ALLOWED_ORIGINS = (
@@ -42,6 +43,14 @@ const AUDIT_RELAY_TTL_MS = 10 * 60 * 1000;
 const AUDIT_RELAY_MAX_ENTRIES = 20;
 const AUDIT_RELAY_MAX_BYTES = 60000;
 const AUDIT_RELAY_MAX_NONCES = 100;
+const MARKET_RETENTION_DAYS_RAW = Number.parseInt(
+  process.env.STATS_MARKET_RETENTION_DAYS ?? "30",
+  10,
+);
+const MARKET_RETENTION_DAYS =
+  Number.isFinite(MARKET_RETENTION_DAYS_RAW) && MARKET_RETENTION_DAYS_RAW > 0
+    ? MARKET_RETENTION_DAYS_RAW
+    : 30;
 const auditRelay = new Map<string, { ts: number; data: unknown }>();
 const auditRelayNonces = new Map<string, { ts: number; token: string }>();
 function utf8ByteLength(value: string): number {
@@ -210,6 +219,42 @@ db.exec(`
     ON inventory_events (ts);
   CREATE INDEX IF NOT EXISTS idx_inventory_events_character_ts
     ON inventory_events (character, ts);
+`);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS market_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    server TEXT NOT NULL,
+    map TEXT,
+    item TEXT NOT NULL,
+    level INTEGER NOT NULL DEFAULT 0,
+    stat TEXT NOT NULL DEFAULT '',
+    side TEXT NOT NULL CHECK (side IN ('bid', 'ask', 'sale')),
+    price REAL NOT NULL,
+    qty REAL NOT NULL DEFAULT 1,
+    seller TEXT,
+    slot TEXT,
+    rid TEXT,
+    observer TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_market_observations_lookup
+    ON market_observations (server, item, level, stat, ts);
+  CREATE INDEX IF NOT EXISTS idx_market_observations_ts
+    ON market_observations (ts);
+
+  CREATE TABLE IF NOT EXISTS pricing_rules (
+    item TEXT NOT NULL,
+    level INTEGER NOT NULL DEFAULT 0,
+    stat TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual', 'hold')),
+    reserve REAL,
+    price REAL,
+    max_qty INTEGER,
+    note TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (item, level, stat)
+  );
 `);
 
 const sampleColumns = db.prepare("PRAGMA table_info(samples)").all() as Array<{ name: string }>;
@@ -872,6 +917,19 @@ function extractBasic(req: Request): { user: string; password: string } | null {
 function authorizeIngest(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearer(req);
   if (!token || !tokensEqual(token, STATS_TOKEN)) {
+    res.status(401).json({ ok: false, error: "unauthorized" });
+    return;
+  }
+  next();
+}
+
+function authorizePricing(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearer(req);
+  if (!PRICING_TOKEN) {
+    res.status(503).json({ ok: false, error: "PRICING_TOKEN is not configured" });
+    return;
+  }
+  if (!token || !tokensEqual(token, PRICING_TOKEN)) {
     res.status(401).json({ ok: false, error: "unauthorized" });
     return;
   }
@@ -3113,6 +3171,275 @@ app.get("/api/series", authorizeView, (req, res) => {
   res.json({ ok: true, samples: rows });
 });
 
+interface MarketObservationInput {
+  ts: number;
+  server: string;
+  map: string | null;
+  item: string;
+  level: number;
+  stat: string;
+  side: "bid" | "ask" | "sale";
+  price: number;
+  qty: number;
+  seller: string | null;
+  slot: string | null;
+  rid: string | null;
+  observer: string | null;
+}
+
+function parseMarketObservations(body: unknown, now: number): MarketObservationInput[] | string {
+  if (!isPlainObject(body)) return "body must be an object";
+  if (!Array.isArray(body.observations)) return "observations must be an array";
+  const observer =
+    typeof body.observer === "string" && body.observer.trim()
+      ? body.observer.trim().slice(0, 80)
+      : null;
+  const out: MarketObservationInput[] = [];
+  for (const raw of body.observations.slice(0, 1000)) {
+    if (!isPlainObject(raw)) continue;
+    const item = typeof raw.item === "string" ? raw.item.trim().slice(0, 80) : "";
+    const server = typeof raw.server === "string" ? raw.server.trim().slice(0, 80) : "";
+    const side = raw.side === "bid" || raw.side === "ask" || raw.side === "sale" ? raw.side : null;
+    const price = Number(raw.price);
+    if (!item || !server || !side || !Number.isFinite(price) || price <= 0) continue;
+    const tsRaw = Number(raw.ts ?? raw.at);
+    const tsCandidate = Number.isFinite(tsRaw) ? Math.trunc(tsRaw) : now;
+    const ts = Math.max(now - MARKET_RETENTION_DAYS * 24 * 60 * 60 * 1000, Math.min(now + 60_000, tsCandidate));
+    const levelRaw = Number(raw.level ?? 0);
+    const level = Number.isFinite(levelRaw) ? Math.max(0, Math.min(12, Math.floor(levelRaw))) : 0;
+    const stat = typeof raw.stat === "string" ? raw.stat.trim().slice(0, 20) : "";
+    const qtyRaw = Number(raw.qty ?? 1);
+    const qty = Number.isFinite(qtyRaw) ? Math.max(1, Math.min(1e9, Math.floor(qtyRaw))) : 1;
+    const map = typeof raw.map === "string" ? raw.map.trim().slice(0, 60) : null;
+    const seller = typeof raw.seller === "string" ? raw.seller.trim().slice(0, 100) : null;
+    const slot = typeof raw.slot === "string" ? raw.slot.trim().slice(0, 40) : null;
+    const rid = typeof raw.rid === "string" ? raw.rid.trim().slice(0, 80) : null;
+    out.push({ ts, server, map, item, level, stat, side, price, qty, seller, slot, rid, observer });
+  }
+  return out;
+}
+
+const insertMarketObservation = db.prepare(
+  `INSERT INTO market_observations
+     (ts, server, map, item, level, stat, side, price, qty, seller, slot, rid, observer)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+);
+
+app.post("/api/market/ingest", authorizeIngest, (req, res) => {
+  const now = Date.now();
+  const parsed = parseMarketObservations(req.body, now);
+  if (typeof parsed === "string") {
+    res.status(400).json({ ok: false, error: parsed });
+    return;
+  }
+  if (parsed.length === 0) {
+    res.json({ ok: true, inserted: 0, ts: now });
+    return;
+  }
+  const tx = db.transaction((rows: MarketObservationInput[]) => {
+    for (const row of rows) {
+      insertMarketObservation.run(
+        row.ts, row.server, row.map, row.item, row.level, row.stat, row.side,
+        row.price, row.qty, row.seller, row.slot, row.rid, row.observer,
+      );
+    }
+  });
+  tx(parsed);
+  res.json({ ok: true, inserted: parsed.length, ts: now });
+});
+
+function quantile(sorted: number[], q: number): number | null {
+  if (sorted.length === 0) return null;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+app.get("/api/market/quotes", authorizeView, (req, res) => {
+  const now = Date.now();
+  const server = firstQueryValue(req.query.server) ?? "";
+  if (!server) {
+    res.status(400).json({ ok: false, error: "server is required" });
+    return;
+  }
+  const hoursRaw = Number.parseInt(firstQueryValue(req.query.hours) ?? "336", 10);
+  const hours = Number.isFinite(hoursRaw) ? Math.min(720, Math.max(1, hoursRaw)) : 336;
+  const cutoff = now - hours * 3_600_000;
+  const itemsRaw = firstQueryValue(req.query.items);
+  const items = itemsRaw
+    ? itemsRaw.split(",").map((v) => v.trim()).filter(Boolean).slice(0, 200)
+    : null;
+  const itemClause = items && items.length > 0
+    ? ` AND item IN (${items.map(() => "?").join(",")})`
+    : "";
+  const params: unknown[] = [server, cutoff, ...(items && items.length > 0 ? items : [])];
+  const rows = db
+    .prepare(
+      `SELECT ts, item, level, stat, side, price, qty, seller, slot, rid
+       FROM (
+         SELECT ts, item, level, stat, side, price, qty, seller, slot, rid,
+                ROW_NUMBER() OVER (
+                  PARTITION BY item, level, stat, side, COALESCE(seller, ''), COALESCE(slot, ''), COALESCE(rid, '')
+                  ORDER BY ts DESC, id DESC
+                ) AS rn
+         FROM market_observations
+         WHERE server = ? AND ts >= ?${itemClause}
+       )
+       WHERE rn = 1
+       ORDER BY item ASC, level ASC, stat ASC, side ASC, ts DESC
+       LIMIT 100000`,
+    )
+    .all(...params) as Array<{
+      ts: number; item: string; level: number; stat: string; side: string;
+      price: number; qty: number; seller: string | null; slot: string | null; rid: string | null;
+    }>;
+  const allowed = items ? new Set(items) : null;
+  type Agg = {
+    item: string; level: number; stat: string;
+    bids: Map<string, { price: number; qty: number; ts: number }>;
+    asks: Map<string, { price: number; qty: number; ts: number; seller: string | null }>;
+    sales: Array<{ price: number; qty: number; ts: number }>;
+    lastSeenAt: number;
+  };
+  const map = new Map<string, Agg>();
+  for (const row of rows) {
+    if (allowed && !allowed.has(row.item)) continue;
+    const key = `${row.item}|${row.level}|${row.stat}`;
+    let agg = map.get(key);
+    if (!agg) {
+      agg = { item: row.item, level: row.level, stat: row.stat, bids: new Map(), asks: new Map(), sales: [], lastSeenAt: 0 };
+      map.set(key, agg);
+    }
+    agg.lastSeenAt = Math.max(agg.lastSeenAt, row.ts);
+    const listingKey = `${row.seller ?? ""}|${row.slot ?? ""}|${row.rid ?? ""}`;
+    if (row.side === "bid") {
+      const prev = agg.bids.get(listingKey);
+      if (!prev || row.ts >= prev.ts) {
+        agg.bids.set(listingKey, { price: row.price, qty: row.qty, ts: row.ts });
+      }
+    } else if (row.side === "ask") {
+      const prev = agg.asks.get(listingKey);
+      if (!prev || row.ts >= prev.ts) {
+        agg.asks.set(listingKey, { price: row.price, qty: row.qty, ts: row.ts, seller: row.seller });
+      }
+    } else if (row.side === "sale") {
+      agg.sales.push({ price: row.price, qty: row.qty, ts: row.ts });
+    }
+  }
+  const quotes: Record<string, any> = {};
+  for (const [key, agg] of map) {
+    agg.sales.sort((a, b) => a.ts - b.ts);
+    const bidRows = Array.from(agg.bids.values());
+    const askRows = Array.from(agg.asks.values());
+    const bidPrices = bidRows.map((r) => r.price).sort((a, b) => a - b);
+    const askPrices = askRows.map((r) => r.price).sort((a, b) => a - b);
+    const salePrices = agg.sales.slice(-200).map((r) => r.price).sort((a, b) => a - b);
+    const bestBid = bidPrices.length ? bidPrices[bidPrices.length - 1] : null;
+    const bestAsk = askPrices.length ? askPrices[0] : null;
+    const askSellers = new Set(askRows.map((r) => r.seller ?? "").filter(Boolean)).size;
+    const lastBid = bidRows.reduce<{ price: number; ts: number } | null>(
+      (best, r) => (!best || r.ts > best.ts ? { price: r.price, ts: r.ts } : best), null);
+    const lastAsk = askRows.reduce<{ price: number; ts: number } | null>(
+      (best, r) => (!best || r.ts > best.ts ? { price: r.price, ts: r.ts } : best), null);
+    const lastSale = agg.sales.length ? agg.sales[agg.sales.length - 1] : null;
+    quotes[key] = {
+      server, item: agg.item, level: agg.level, stat: agg.stat,
+      bestBid,
+      bestAsk,
+      p25Ask: quantile(askPrices, 0.25),
+      p50Ask: quantile(askPrices, 0.5),
+      askCount: askRows.length,
+      askSellerCount: askSellers,
+      bidCount: bidRows.length,
+      lastBid,
+      lastAsk,
+      lastSalePrice: lastSale?.price ?? null,
+      lastSaleAt: lastSale?.ts ?? null,
+      saleCount: agg.sales.length,
+      medianSale: quantile(salePrices, 0.5),
+      lastSeenAt: agg.lastSeenAt,
+    };
+  }
+  res.json({ ok: true, generatedAt: now, filters: { server, hours, items }, quotes });
+});
+
+function parsePricingRule(raw: unknown, now: number): Record<string, any> | null {
+  if (!isPlainObject(raw)) return null;
+  const item = typeof raw.item === "string" ? raw.item.trim().slice(0, 80) : "";
+  if (!item) return null;
+  const levelRaw = Number(raw.level ?? 0);
+  const level = Number.isFinite(levelRaw) ? Math.max(0, Math.min(12, Math.floor(levelRaw))) : 0;
+  const stat = typeof raw.stat === "string" ? raw.stat.trim().slice(0, 20) : "";
+  const mode = raw.mode === "manual" || raw.mode === "hold" || raw.mode === "auto" ? raw.mode : "auto";
+  const numOrNull = (v: unknown): number | null => {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const maxQtyRaw = numOrNull(raw.max_qty ?? raw.maxQty);
+  const priceVal = numOrNull(raw.price);
+  if (mode === "manual" && !(priceVal !== null && priceVal > 0)) {
+    return null;
+  }
+  if (mode === "manual" && priceVal !== null && priceVal <= 0) {
+    return null;
+  }
+  return {
+    item, level, stat, mode,
+    reserve: numOrNull(raw.reserve),
+    price: priceVal,
+    max_qty: maxQtyRaw === null ? null : Math.max(1, Math.floor(maxQtyRaw)),
+    note: typeof raw.note === "string" ? raw.note.trim().slice(0, 200) : null,
+    updated_at: now,
+  };
+}
+
+app.get("/api/pricing/rules", authorizeView, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT item, level, stat, mode, reserve, price, max_qty, note, updated_at
+       FROM pricing_rules ORDER BY item ASC, level ASC, stat ASC`,
+    )
+    .all();
+  res.json({ ok: true, generatedAt: Date.now(), rules: rows });
+});
+
+const upsertPricingRule = db.prepare(
+  `INSERT INTO pricing_rules (item, level, stat, mode, reserve, price, max_qty, note, updated_at)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(item, level, stat) DO UPDATE SET
+     mode = excluded.mode,
+     reserve = excluded.reserve,
+     price = excluded.price,
+     max_qty = excluded.max_qty,
+     note = excluded.note,
+     updated_at = excluded.updated_at`,
+);
+
+app.post("/api/pricing/rules", authorizePricing, (req, res) => {
+  const now = Date.now();
+  const rawRules = isPlainObject(req.body) && Array.isArray(req.body.rules)
+    ? req.body.rules
+    : [req.body];
+  const parsed = rawRules
+    .slice(0, 100)
+    .map((raw) => parsePricingRule(raw, now))
+    .filter((r): r is Record<string, any> => r !== null);
+  if (parsed.length === 0) {
+    res.status(400).json({ ok: false, error: "no valid rules" });
+    return;
+  }
+  const tx = db.transaction((rules: Record<string, any>[]) => {
+    for (const r of rules) {
+      upsertPricingRule.run(r.item, r.level, r.stat, r.mode, r.reserve, r.price, r.max_qty, r.note, r.updated_at);
+    }
+  });
+  tx(parsed);
+  res.json({ ok: true, updated: parsed.length, rules: parsed });
+});
+
 app.get("/", authorizeView, (req, res) => {
   const todayUtc = Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
   const fromMs = parseDateInput(req.query.from) ?? todayUtc - 6 * 24 * 60 * 60 * 1000;
@@ -3172,6 +3499,10 @@ function cleanupInventoryData(): void {
 
 function cleanupOldSamples(): void {
   cleanupInventoryData();
+  if (Number.isFinite(MARKET_RETENTION_DAYS) && MARKET_RETENTION_DAYS > 0) {
+    const marketCutoff = Date.now() - MARKET_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    db.prepare("DELETE FROM market_observations WHERE ts < ?").run(marketCutoff);
+  }
   if (!Number.isFinite(RETENTION_DAYS) || RETENTION_DAYS <= 0) return;
   const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
   const samples = db.prepare("DELETE FROM samples WHERE ts < ?").run(cutoff);
